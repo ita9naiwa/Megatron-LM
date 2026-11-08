@@ -435,14 +435,10 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     zero_jump.validate()
     zero_jump.finalize()
     assert zero_jump.checkpoint.replication_jump == 0
-    # A run that builds no optimizer has no optimizer state to load: --skip-train (under an RL
-    # step too) and --rl-skip-optimizer disable the load, once.
-    run_config.validation.skip_train = skip == "skip_train"
-    run_config.rl.perform_rl_step = True
-    run_config.rl.rl_skip_optimizer = skip == "rl_skip_optimizer"
+    # --skip-train only evaluates: the optimizer load is disabled, once.
+    run_config.validation.skip_train = True
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
-    monkeypatch.setattr(type(run_config), "_validate_rl_config", lambda *a, **k: None)
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
     assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
@@ -603,7 +599,6 @@ def test_fault_tolerance_sees_the_finalized_checkpoint_policy(monkeypatch, run_c
     run_config.checkpoint = CheckpointConfig(save="/ckpt/out", **_conversion())
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
-    monkeypatch.setattr(run_config, "_validate_rl_config", lambda *a, **k: None)
     seen = []
 
     class StopAtFaultTolerance(Exception):

@@ -1020,22 +1020,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
-        # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
-        # and optimizer precision settings are accurate for the rest of finalization.
-        if self.mixed_precision is not None:
-            self.mixed_precision = get_mixed_precision_config(self.mixed_precision)
-            self.mixed_precision.validate()
-            self.mixed_precision.setup(self.model, self.optimizer, self.ddp)
-        if self.comm_overlap is not None:
-            self.comm_overlap.data_parallel_size = self.get_data_parallel_size()
-            self.comm_overlap.finalize()
-            self.comm_overlap.setup(self.model, self.optimizer, self.ddp)
-            # DP-dependent defaults and overrides are now available to validators.
-            self.validate()
-
-        # Checkpoint derivations. The conditions are validate_args', and the warning fires only
-        # when a value changes, so a CLI run, whose arguments validate_args already normalized,
-        # stays silent.
+        # The conditions are validate_args', and the warning fires only when a value changes, so a
+        # CLI run, whose arguments validate_args already normalized, stays silent.
         if self.checkpoint.ckpt_convert_format is not None:
             # A conversion run exits instead of training from random weights.
             self.checkpoint.exit_on_missing_checkpoint = True
