@@ -1,15 +1,10 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import copy
-import inspect
 import os
-from contextlib import nullcontext
 from functools import partial
 
 import torch
 
-from gpt_builders import gpt_builder
-from hybrid_builders import hybrid_builder
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -41,93 +36,16 @@ from megatron.training.argument_utils import (
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
 )
-from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
+from megatron.training.arguments import parse_and_validate_args
 from megatron.training.config import AlgorithmConfigContainer, RLConfig, RootConfigContainer
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import is_hybrid_model
-from model_provider import model_provider
 
 stimer = StragglerDetector()
 
 import logging
 
 logging.basicConfig(level=logging.INFO, force=True)
-
-def _transformer_config_from_args(args):
-    """Build an RL run's transformer config from its arguments.
-
-    RL configures local CUDA graphs for the inference engine and switches them off around the
-    trainer's passes, so a full activation recomputation, which recomputes whole layers, never
-    covers a captured graph. TransformerConfig holds one cuda_graph_impl for the whole run and
-    refuses that pair. Here it is checked the way it runs: once as the trainer's passes see it
-    (the recomputation, no graphs) and once as the engine sees it (the graphs, no recomputation).
-
-    With --rl-training-cuda-graphs the graphs stay on in the trainer's passes: the pair is left
-    to TransformerConfig, which refuses it (and to RLConfig.validate_run, which says why).
-    """
-    if (
-        args.recompute_granularity != "full"
-        or args.cuda_graph_impl != "local"
-        or args.rl_training_cuda_graphs
-    ):
-        return core_transformer_config_from_args(args)
-
-    # The trainer's passes. Built for TransformerConfig's checks of the recomputation only.
-    trainer_args = copy.copy(args)
-    trainer_args.cuda_graph_impl = "none"
-    trainer_args.inference_cuda_graph_scope = None
-    core_transformer_config_from_args(trainer_args)
-
-    # The engine's passes. This is the run's config; the recomputation is set on it afterwards.
-    recompute_granularity = args.recompute_granularity
-    args.recompute_granularity = None
-    try:
-        config = core_transformer_config_from_args(args)
-    finally:
-        args.recompute_granularity = recompute_granularity
-    config.recompute_granularity = recompute_granularity
-    return config
-
-
-def _model_config_from_args(args):
-    """Build an RL run's model config from its arguments (see _transformer_config_from_args)."""
-    if is_hybrid_model(args):
-        return hybrid_config_from_args(
-            args, config=_transformer_config_from_args(args), vocab_size_from_tokenizer=True
-        )
-    # A YAML run takes its transformer config from the YAML file, not from these arguments.
-    config = _transformer_config_from_args(args) if args.yaml_cfg is None else None
-    return gpt_config_from_args(args, config=config, vocab_size_from_tokenizer=True)
-
-
-def _gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
-    build_model_context = nullcontext
-    build_model_context_args = {}
-    if args.fp8_param_gather:
-        try:
-            from transformer_engine.pytorch import fp8_model_init
-
-            build_model_context = fp8_model_init
-            build_model_context_args["enabled"] = True
-
-            # Check if fp8_model_init supports preserve_high_precision_init_val
-            if "preserve_high_precision_init_val" in inspect.signature(fp8_model_init).parameters:
-                build_model_context_args["preserve_high_precision_init_val"] = True
-        except:  # noqa E722
-            raise RuntimeError(
-                "--fp8-param-gather requires `fp8_model_init` from TransformerEngine, but not found."
-            )
-
-    with build_model_context(**build_model_context_args):
-        return gpt_builder(
-            args,
-            pre_process,
-            post_process,
-            vp_stage=vp_stage,
-            config=config,
-            pg_collection=pg_collection,
-        )
-
 
 # define spiky loss as a variation of 20% or more
 SPIKY_LOSS_PERC = 0.2
@@ -437,28 +355,6 @@ if __name__ == "__main__":
     # Temporary for transition to core datasets
     train_valid_test_datasets_provider.is_distributed = True
 
-    def _model_builder(
-        args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None
-    ):
-        if is_hybrid_model(args):
-            return hybrid_builder(
-                args,
-                pre_process,
-                post_process,
-                vp_stage,
-                config=config,
-                pg_collection=pg_collection,
-            )
-        else:
-            return _gpt_builder(
-                args,
-                pre_process,
-                post_process,
-                vp_stage,
-                config=config,
-                pg_collection=pg_collection,
-            )
-
     def _add_rl_entry_args(parser):
         """RL entry point: the inference server flags plus the RL section."""
         return add_rl_args(add_inference_args(parser))
@@ -490,13 +386,8 @@ if __name__ == "__main__":
     rl_cfg = root.algorithm.rl
     inference_container = root.inference
     assert rl_cfg.perform_rl_step, "train_rl.py requires --perform-rl-step."
-    rl_model_provider = partial(model_provider, _model_builder)
 
-    rl_setup = RLSetupCallback(
-        inference_container,
-        model_provider=rl_model_provider,
-        model_type=ModelType.encoder_or_decoder,
-    )
+    rl_setup = RLSetupCallback(inference_container, model_type=ModelType.encoder_or_decoder)
 
     def next_train_iterator(iteration, current_iterator):
         return next_rollout_iterator(
