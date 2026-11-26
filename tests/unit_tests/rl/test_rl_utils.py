@@ -231,16 +231,14 @@ def test_setup_callback(
     deployment = InferenceConfigContainer(
         model=None, checkpoint=CheckpointConfig(), inference=InferenceSetupConfig()
     )
-    callback = training_setup.RLSetupCallback(
-        deployment, model_provider="provider", model_type="type"
-    )
+    callback = training_setup.RLSetupCallback(deployment, model_type="type")
 
     callback.on_data_init_start(
         CallbackContext(model=["chunk"], optimizer=optimizer, checkpointing_context={"ckpt": 1})
     )
 
     loop_runs = not skip_train
-    expected = [("inference", (deployment, args, "config(chunk)", "provider", "type"))]
+    expected = [("inference", (deployment, args, "config(chunk)", "type"))]
     if loop_runs:
         expected.append(("mb", (args, 4)))
     assert calls == expected
