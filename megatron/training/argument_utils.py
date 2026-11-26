@@ -31,7 +31,6 @@ from megatron.core.transformer import TransformerConfig, WideResidualConfig
 from megatron.core.transformer.spec_utils import ModuleSpec, import_module
 from megatron.core.tuning import AutotunePolicy
 from megatron.training.config import (
-    AlgorithmConfigContainer,
     CheckpointConfig,
     DataConfig,
     DataloaderConfig,
@@ -49,7 +48,6 @@ from megatron.training.config import (
     ProfilingConfig,
     RerunStateMachineConfig,
     RNGConfig,
-    RootConfigContainer,
     SchedulerConfig,
     StragglerDetectionConfig,
     TokenizerConfig,
@@ -60,7 +58,6 @@ from megatron.training.config.dataset_config import dataset_type_from_family
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.models import (
     BertModelConfig,
-    DistillationConfig,
     GPTModelConfig,
     HybridModelConfig,
     LLaVAModelConfig,
@@ -1224,10 +1221,30 @@ def offline_distillation_config_from_args(args: Namespace) -> OfflineDistillatio
     """Translate the ``--logits-save-*`` / ``--logits-load-*`` flags into the run's section."""
     teacher_save = None
     student_load = None
-    if getattr(args, "logits_save_directory", None) is not None:
-        teacher_save = _default_config_from_args(LogitsSaveConfig, args, prefix="logits_save")
-    if getattr(args, "logits_load_directory", None) is not None:
-        student_load = _default_config_from_args(LogitsLoadConfig, args, prefix="logits_load")
+    if args.logits_save_dir is not None:
+        teacher_save = LogitsSaveConfig(
+            directory=args.logits_save_dir,
+            top_k=args.logits_save_top_k,
+            top_p=args.logits_save_top_p,
+            min_k=args.logits_save_top_p_min_k,
+            dtype=args.logits_save_dtype,
+        )
+        if not args.freeze_all_layers:
+            warn_rank_0(
+                '--logits-save-dir without --freeze-all-layers: the LM loss is still computed and '
+                'gradients will update the model while logits are dumped. This is intended only '
+                'when dumping logits during active training; for a frozen-teacher dump pass '
+                '--freeze-all-layers.'
+            )
+    if args.logits_load_dir is not None:
+        student_load = LogitsLoadConfig(
+            directory=args.logits_load_dir,
+            loss_alpha=args.logits_load_kd_loss_alpha,
+            decode_threads=args.logits_load_decode_threads,
+            msc_prefetch_depth=args.logits_load_msc_prefetch_depth,
+            ignore_errors=args.logits_load_ignore_errors,
+            ignore_hash=args.logits_load_ignore_hash,
+        )
     if teacher_save is None and student_load is None:
         return None
     config = OfflineDistillationConfig(teacher_save=teacher_save, student_load=student_load)
@@ -1288,23 +1305,6 @@ def pretrain_cfg_container_from_args(
     )
 
     return cfg
-
-
-def root_cfg_container_from_args(
-    args: Namespace,
-    pretrain: PretrainConfigContainer,
-    *,
-    distillation: DistillationConfig | None = None,
-) -> RootConfigContainer:
-    """Compose a training run's root container: `pretrain` and its algorithm sections, the
-    offline distillation the common arguments configure and the entry point's `distillation`."""
-    offline_distillation = offline_distillation_config_from_args(args)
-    algorithm = None
-    if distillation is not None or offline_distillation is not None:
-        algorithm = AlgorithmConfigContainer(
-            distillation=distillation, offline_distillation=offline_distillation
-        )
-    return RootConfigContainer(training=pretrain, algorithm=algorithm)
 
 
 def inference_cfg_from_args(args: Namespace) -> InferenceSetupConfig:
