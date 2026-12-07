@@ -48,6 +48,7 @@ def _build_gemma4_vl_model(
     pre_process: bool | None,
     post_process: bool | None,
     vp_stage: int | None,
+    model_class: type[Gemma4VLModel] | None = None,
 ) -> Gemma4VLModel:
     if model_config.vision_config is None or model_config.text_config is None:
         raise ValueError(
@@ -64,7 +65,7 @@ def _build_gemma4_vl_model(
             pg_collection.pp
         )
 
-    model = Gemma4VLModel(
+    model = (model_class or Gemma4VLModel)(
         model_config.transformer,
         pre_process=pre_process,
         post_process=post_process,
