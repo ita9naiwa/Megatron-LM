@@ -23,6 +23,7 @@ import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed.tensor import Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
+from . import multimem
 from .placement import validate_placements
 from .range import Range
 
@@ -173,6 +174,86 @@ def uneven_allgather_to_symmetric_peers(
     handle.barrier(channel=0)
 
 
+def _pull_from_peers(handle, numel: int, src: torch.Tensor, start: int) -> torch.Tensor:
+    """Copy ``src[start:start + numel]`` of every peer into row ``peer`` of a new tensor.
+
+    Copy engines read the peers' buffers over NVLink at full bandwidth; summing the rows
+    afterwards is local. Costs a ``world_size x numel`` temporary.
+    """
+    parts = src.new_empty((handle.world_size, numel))
+    if numel:
+        for peer in range(handle.world_size):
+            parts[peer].copy_(handle.get_buffer(peer, (numel,), src.dtype, start))
+    return parts
+
+
+def _reduce_scatter_uneven_staged(
+    peer_chunks: list[torch.Tensor], out: torch.Tensor, group: dist.ProcessGroup
+) -> None:
+    """Sum each peer's ``peer_chunks`` entry into its ``out`` through a padded NCCL buffer.
+
+    ``peer_chunks`` are this rank's partials of each peer's range, in group-rank order. Works
+    for any group, including one spanning NVLink domains, at the cost of temporary buffers and
+    a copy-in and copy-out around the padded reduce-scatter.
+    """
+    sizes = [chunk.numel() for chunk in peer_chunks]
+    width = max(sizes, default=0)
+    if not width:
+        return
+    send = out.new_zeros(width * len(peer_chunks))
+    destinations = []
+    sources = []
+    for peer, (chunk, size) in enumerate(zip(peer_chunks, sizes, strict=True)):
+        if size:
+            destinations.append(send.narrow(0, peer * width, size))
+            sources.append(chunk)
+    torch._foreach_copy_(destinations, sources)
+    received = out.new_empty(width)
+    dist.reduce_scatter_tensor(received, send, op=dist.ReduceOp.SUM, group=group)
+    out.copy_(received.narrow(0, 0, out.numel()))
+
+
+def uneven_reduce_scatter_from_symmetric_peers(
+    src: torch.Tensor,
+    out: torch.Tensor,
+    start: int,
+    group: dist.ProcessGroup,
+    peer_chunks: Callable[[], list[torch.Tensor]],
+) -> None:
+    """Reduce-scatter uneven shards: sum ``src[start:]`` over every peer of ``group`` into ``out``.
+
+    ``src`` is a symmetric-memory buffer holding the same range on every peer; ``out`` may
+    alias this rank's range of it. Uses one of:
+
+    - ``multimem.reduce_aligned``: NVSwitch sums the peers' partials, one 16-byte vector per
+      ``multimem.ld_reduce``; the unaligned ends use ``_pull_from_peers``. Needs Triton.
+    - ``_pull_from_peers``: copy every peer's partial of ``out``'s range, then sum locally.
+    - ``_reduce_scatter_uneven_staged``: padded NCCL reduce-scatter of ``peer_chunks()``, for
+      groups not fully LSA-accessible, e.g. spanning NVLink domains. Only this path calls
+      ``peer_chunks``.
+    """
+    handle = symm_mem.rendezvous(src, group=group.group_name)
+    if not _has_full_lsa_coverage(handle):
+        _reduce_scatter_uneven_staged(peer_chunks(), out, group)
+        return
+    # Accumulate 16-bit partials in fp32 and round once.
+    acc_dtype = torch.float32 if out.dtype in (torch.float16, torch.bfloat16) else out.dtype
+    handle.barrier(channel=0)
+    if multimem.supports(handle, out.dtype):
+        # Each rank reads and writes only its own range, so out may alias src here.
+        lo, hi = multimem.reduce_aligned(handle, src, out, start)
+        for a, b in ((0, lo), (hi, out.numel())):
+            if b > a:
+                parts = _pull_from_peers(handle, b - a, src, start + a)
+                out.narrow(0, a, b - a).copy_(parts.sum(dim=0, dtype=acc_dtype))
+        handle.barrier(channel=0)
+        return
+    parts = _pull_from_peers(handle, out.numel(), src, start)
+    # Peers read this rank's src until here, and out may alias it.
+    handle.barrier(channel=0)
+    out.copy_(parts.sum(dim=0, dtype=acc_dtype))
+
+
 def _get_reduce_op(partial_placement: Partial) -> dist.ReduceOp.RedOpType:
     """Convert a DTensor Partial reduction name to a torch.distributed op."""
     reduce_ops = {"sum": dist.ReduceOp.SUM, "avg": dist.ReduceOp.AVG}
@@ -313,13 +394,6 @@ def reduce_scatter(
     reduce_op = _get_reduce_op(partial_placement)
     group = src.mesh.get_group(axis)
     if src.is_symmetric_memory:
-        # Uneven reduce_scatter uses grouped NCCL reduces, which cannot use
-        # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-        if not src.layout.has_equal_shard_sizes:
-            raise NotImplementedError(
-                "Symmetric-memory reduce_scatter() requires equal shard sizes."
-            )
-        src.rendezvous(axis)
         # NCCL symmetric-memory reduce-scatter selects its symmetric kernel
         # for SUM. Preserve the placement's AVG semantics by scaling the
         # SUM result after the collective.
@@ -327,8 +401,18 @@ def reduce_scatter(
             reduce_op = dist.ReduceOp.SUM
 
     if src.layout.has_equal_shard_sizes:
+        if src.is_symmetric_memory:
+            src.rendezvous(axis)
         dist.reduce_scatter_tensor(
             output=out.local_buffer, input=src.local_buffer, op=reduce_op, group=group
+        )
+    elif src.is_symmetric_memory:
+        uneven_reduce_scatter_from_symmetric_peers(
+            src.local_buffer,
+            out.local_buffer,
+            out.offset - src.offset,
+            group,
+            lambda: peer_chunks(src, src, placements, axis),
         )
     else:
         chunks = peer_chunks(src, src, placements, axis)

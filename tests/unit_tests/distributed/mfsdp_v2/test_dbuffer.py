@@ -554,20 +554,27 @@ def test_partial_allreduce_average(distributed_setup):
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
 @pytest.mark.parametrize(
     "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
 )
-def test_partial_reduce_scatter_to_row_atomic(distributed_setup, shard_layout):
-    """Partial buffers reduce-scatter into sharded buffers."""
+def test_partial_reduce_scatter_to_row_atomic(
+    distributed_setup, shard_layout, symmetric_memory, dtype
+):
+    """Partial buffers reduce-scatter in place into sharded buffers."""
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
     rank_scale = float(distributed_setup.rank + 1)
+    # Small integers keep every partial sum exact in bf16 too.
     tensors = [
-        torch.full((5, 3), rank_scale, dtype=torch.float32, device=distributed_setup.device),
-        torch.full((4,), rank_scale * 10, dtype=torch.float32, device=distributed_setup.device),
+        torch.full((5, 3), rank_scale, dtype=dtype, device=distributed_setup.device),
+        torch.full((4,), rank_scale * 10, dtype=dtype, device=distributed_setup.device),
     ]
     layout = _row_atomic_layout(tensors, mesh, shard_layout)
     _assert_layout_matches_shard_layout(layout, tensors, shard_layout)
-    partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial()], layout=layout)
+    with _allocation_scope(distributed_setup, mesh, symmetric_memory):
+        partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial()], layout=layout)
+    assert partial_buffer.is_symmetric_memory == symmetric_memory
 
     destination = partial_buffer.view([RowAtomic()])
     sharded_buffer = partial_buffer.reduce_scatter(0, RowAtomic(), out=destination)
@@ -584,16 +591,19 @@ def test_partial_reduce_scatter_to_row_atomic(distributed_setup, shard_layout):
     assert replicated_buffer.layout == layout
     scale_sum = float(distributed_setup.world_size * (distributed_setup.world_size + 1) // 2)
     expected_tensors = [
-        torch.full((5, 3), scale_sum, dtype=torch.float32, device=distributed_setup.device),
-        torch.full((4,), scale_sum * 10, dtype=torch.float32, device=distributed_setup.device),
+        torch.full((5, 3), scale_sum, dtype=dtype, device=distributed_setup.device),
+        torch.full((4,), scale_sum * 10, dtype=dtype, device=distributed_setup.device),
     ]
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
 
 
+@pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
 @pytest.mark.parametrize(
     "shard_layout", [ShardLayout.PADDED, ShardLayout.UNPADDED], ids=["padded", "unpadded"]
 )
-def test_partial_reduce_scatter_to_row_atomic_average(distributed_setup, shard_layout):
+def test_partial_reduce_scatter_to_row_atomic_average(
+    distributed_setup, shard_layout, symmetric_memory
+):
     """Partial buffers can reduce-scatter with AVG."""
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
     rank_scale = float(distributed_setup.rank + 1)
@@ -602,7 +612,9 @@ def test_partial_reduce_scatter_to_row_atomic_average(distributed_setup, shard_l
         torch.full((4,), rank_scale * 10, dtype=torch.float32, device=distributed_setup.device),
     ]
     layout = _row_atomic_layout(tensors, mesh, shard_layout)
-    partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial("avg")], layout=layout)
+    with _allocation_scope(distributed_setup, mesh, symmetric_memory):
+        partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial("avg")], layout=layout)
+    assert partial_buffer.is_symmetric_memory == symmetric_memory
 
     sharded_buffer = partial_buffer.reduce_scatter(0, RowAtomic())
     replicated_buffer = sharded_buffer.allgather(0)
@@ -1254,6 +1266,43 @@ def test_allgather_uneven_staged_fills_each_peer_range(distributed_setup, tensor
     _assert_dbuffer_local_tensors_close(destination, tensors)
 
 
+@pytest.mark.parametrize("tensor_owners", [None, (1, 1, 0)], ids=["row_atomic", "empty_ranks"])
+def test_reduce_scatter_uneven_staged_sums_each_peer_range(distributed_setup, tensor_owners):
+    """The padded NCCL fallback sums uneven partials, including empty shards, into each rank."""
+    if distributed_setup.world_size < 3:
+        pytest.skip("Uneven layouts with an empty rank require at least 3 ranks.")
+
+    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
+    rank_scale = float(distributed_setup.rank + 1)
+    tensors = [t * rank_scale for t in _same_tensors_on_all_ranks(distributed_setup.device)]
+    if tensor_owners is None:
+        placement = RowAtomic()
+        layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
+    else:
+        placement = TensorAtomic()
+        layout = layout_builder.build_for_tensor_atomic(
+            (tensor.shape for tensor in tensors), dp_size=mesh.size(), tensor_owners=tensor_owners
+        )
+    assert not layout.has_equal_shard_sizes
+    partial_buffer = DBuffer.distribute_tensors(tensors, mesh, [Partial()], layout=layout)
+    sharded_buffer = DBuffer(mesh, [placement], layout, partial_buffer.dtype, partial_buffer.device)
+
+    comm_utils._reduce_scatter_uneven_staged(
+        comm_utils.peer_chunks(partial_buffer, partial_buffer, [placement], 0),
+        sharded_buffer.local_buffer,
+        mesh.get_group(0),
+    )
+
+    scale_sum = float(distributed_setup.world_size * (distributed_setup.world_size + 1) // 2)
+    expected = DBuffer.distribute_tensors(
+        [t * scale_sum for t in _same_tensors_on_all_ranks(distributed_setup.device)],
+        mesh,
+        [placement],
+        layout=layout,
+    )
+    torch.testing.assert_close(sharded_buffer.local_buffer, expected.local_buffer, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("send", ["multicast", "copy_to_peers"])
 def test_symmetric_peer_writes_into_view_keep_surrounding_data(distributed_setup, send):
     """Both direct paths write each shard into ``out``, a view inside a larger symmetric
@@ -1351,8 +1400,11 @@ def test_replicate_view_round_trip_with_tensor_atomic(distributed_setup):
     _assert_dbuffer_local_tensors_close(sharded_buffer.allgather(0), tensors)
 
 
+@pytest.mark.parametrize("symmetric_memory", [False, True], ids=["regular", "symmetric"])
 @pytest.mark.parametrize("tensor_owners", [(1, 0, 1), (1, 1, 1)])
-def test_partial_reduce_scatter_to_tensor_atomic(distributed_setup, tensor_owners):
+def test_partial_reduce_scatter_to_tensor_atomic(
+    distributed_setup, tensor_owners, symmetric_memory
+):
     """Partial buffers reduce-scatter in place into TensorAtomic shards with SUM."""
     if distributed_setup.world_size < 2:
         pytest.skip("TensorAtomic reduce-scatter test requires at least 2 ranks.")
@@ -1364,14 +1416,18 @@ def test_partial_reduce_scatter_to_tensor_atomic(distributed_setup, tensor_owner
         torch.full((4,), rank_scale * 10, dtype=torch.float32, device=distributed_setup.device),
         torch.full((3, 7), rank_scale, dtype=torch.float32, device=distributed_setup.device),
     ]
-    partial_buffer = DBuffer.distribute_tensors(
-        tensors,
-        mesh,
-        [Partial()],
-        layout=layout_builder.build_for_tensor_atomic(
-            (tensor.shape for tensor in tensors), dp_size=mesh.size(), tensor_owners=tensor_owners
-        ),
-    )
+    with _allocation_scope(distributed_setup, mesh, symmetric_memory):
+        partial_buffer = DBuffer.distribute_tensors(
+            tensors,
+            mesh,
+            [Partial()],
+            layout=layout_builder.build_for_tensor_atomic(
+                (tensor.shape for tensor in tensors),
+                dp_size=mesh.size(),
+                tensor_owners=tensor_owners,
+            ),
+        )
+    assert partial_buffer.is_symmetric_memory == symmetric_memory
     layout = partial_buffer.layout
     rank = mesh.get_local_rank(0)
 
