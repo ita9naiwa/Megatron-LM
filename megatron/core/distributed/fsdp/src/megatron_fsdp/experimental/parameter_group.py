@@ -23,7 +23,7 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Partial, Replicate
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
@@ -114,8 +114,8 @@ class FsdpParameterGroup:
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
-    # Whether the last installed .grad views use a distinct optimizer layout.
-    _optimizer_grad_view_installed: bool
+    # Whether outer reduction finalized the accumulator, requiring a fresh sum next backward.
+    _outer_gradients_reduced: bool
     # dtype of the reduce-scatter input (partial_grad): MixedPrecisionPolicy.grad_comm_dtype,
     # or main_grad's dtype when unset.
     grad_comm_dtype: torch.dtype
@@ -384,7 +384,7 @@ class FsdpParameterGroup:
         self.main_grad = None
         self.partial_grad = None
         self.pre_optimizer_main_grad = None
-        self._optimizer_grad_view_installed = False
+        self._outer_gradients_reduced = False
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -430,7 +430,7 @@ class FsdpParameterGroup:
             setattr(parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
 
             sharded_parameter = nn.Parameter(
-                self.main_weight.get_dtensor(index), requires_grad=parameter.requires_grad
+                self.main_weight.get_tensor_view(index), requires_grad=parameter.requires_grad
             )
             copy_parameter_attributes(parameter, sharded_parameter)
             if main_grad_dtype:
@@ -741,7 +741,7 @@ class FsdpParameterGroup:
                 else:
                     torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
         if stale:
-            self._install_sharded_grads(self.main_grad)
+            self._install_sharded_grads()
 
     def _main_grad_is_stale(self) -> bool:
         """Whether the next contribution must overwrite main_grad before accumulation."""
@@ -749,7 +749,7 @@ class FsdpParameterGroup:
         # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
         # zero_grad(False) might leave main_grad as [0, 0, old, old]. Overwrite it
         # with the first contribution so the old values do not enter the new sum.
-        if self._optimizer_grad_view_installed:
+        if self._outer_gradients_reduced:
             return True
 
         has_any_grad = False
@@ -768,8 +768,8 @@ class FsdpParameterGroup:
         """Reduce and release partial_grad across DP-inner, accumulating into main_grad.
 
         main_grad rests at the DP-outer-Partial accumulation placement, accumulating
-        each backward through the standard zero_grad contract, and ``.grad`` binds to
-        it. The last-microbatch DP-outer reduction is applied separately by
+        each backward through the standard zero_grad contract. ``.grad`` binds to the
+        optimizer-sized view, filled by the last-microbatch DP-outer reduction in
         ``reduce_outer_gradients``; the caller (``_reduce_gradient_groups``)
         decides when and on which stream to run it, which is what lets the DP-outer
         reduction overlap the next group's DP-inner reduction.
@@ -797,7 +797,7 @@ class FsdpParameterGroup:
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
         if stale:
-            self._install_sharded_grads(self.main_grad)
+            self._install_sharded_grads()
         self.partial_grad = None
 
     def reduce_outer_gradients(self) -> None:
@@ -816,16 +816,17 @@ class FsdpParameterGroup:
         if self.pre_optimizer_main_grad is self.main_grad:
             # Optimizer layout equals the accumulation layout (e.g. plain DP): no
             # DP-outer axis to reduce, so grads already rest finalized.
-            self._install_sharded_grads(self.main_grad)
+            self._install_sharded_grads()
             return
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
-        self._install_sharded_grads(self.pre_optimizer_main_grad)
+        self._install_sharded_grads()
+        self._outer_gradients_reduced = True
 
-    def _install_sharded_grads(self, grad_buffer: DBuffer) -> None:
-        """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
+    def _install_sharded_grads(self) -> None:
+        """Bind each sharded parameter's ``.grad`` to its optimizer-sized gradient view."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
-        self._optimizer_grad_view_installed = grad_buffer is not self.main_grad
+            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_tensor_view(index)
+        self._outer_gradients_reduced = False
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
@@ -836,3 +837,16 @@ def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGrou
     if parameter_group_ref is None:
         return None
     return parameter_group_ref()
+
+
+def as_dtensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> DTensor:
+    """Wrap a parameter shard or its elementwise state using the owning buffer's layout."""
+    if isinstance(tensor, DTensor):
+        return tensor
+    group = get_containing_parameter_group(parameter)
+    if group is None:
+        raise ValueError("Parameter is not owned by Megatron-FSDP.")
+    index = next(i for i, p in enumerate(group.fsdp_parameters) if p.sharded is parameter)
+    if tensor is not None and tensor.shape != parameter.shape:
+        raise ValueError("Tensor must have the same local shape as its parameter.")
+    return group.main_weight.get_dtensor(index, local_tensor=tensor)
