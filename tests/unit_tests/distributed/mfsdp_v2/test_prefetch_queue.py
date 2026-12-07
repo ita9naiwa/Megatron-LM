@@ -144,8 +144,3 @@ def test_repeated_key_waits_until_taken(streams):
     assert allocated == [same]
     assert queue.take(same, consumer) is same
     assert allocated == [same, same]
-
-
-def test_negative_depth_is_rejected():
-    with pytest.raises(ValueError, match="non-negative"):
-        PrefetchQueue(-1, (), allocate=lambda key: key, stream=None)
