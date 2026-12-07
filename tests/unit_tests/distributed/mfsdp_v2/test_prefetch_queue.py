@@ -114,13 +114,36 @@ def test_release_drops_waiting_buffers_on_allocating_stream(streams):
     assert freed == [1, 1]
 
 
-def test_repeated_waiting_key_is_rejected(streams):
-    """A key still waiting for its consumer cannot be prefetched again."""
-    alloc, _consumer = streams
-    key = object()
-    queue = _queue(2, [key, key], lambda item: item, alloc)
-    with pytest.raises(RuntimeError, match="already has a waiting buffer"):
-        queue.prefetch()
+def test_repeated_key_waits_until_taken(streams):
+    """A repeated key is allocated again only after its waiting buffer is taken."""
+    alloc, consumer = streams
+    first, second = object(), object()
+    allocated: list[object] = []
+
+    def allocate(key):
+        assert alloc.depth == 1
+        allocated.append(key)
+        return key
+
+    queue = _queue(2, [first, second, first, second], allocate, alloc)
+    queue.prefetch()
+    assert allocated == [first, second]
+
+    assert queue.take(first, consumer) is first
+    assert allocated == [first, second, first]
+    assert queue.take(second, consumer) is second
+    assert allocated == [first, second, first, second]
+    assert queue.take(first, consumer) is first
+    assert queue.take(second, consumer) is second
+    assert queue.take(first, consumer) is None
+
+    same = object()
+    allocated.clear()
+    queue = _queue(2, [same, same], allocate, alloc)
+    queue.prefetch()
+    assert allocated == [same]
+    assert queue.take(same, consumer) is same
+    assert allocated == [same, same]
 
 
 def test_negative_depth_is_rejected():

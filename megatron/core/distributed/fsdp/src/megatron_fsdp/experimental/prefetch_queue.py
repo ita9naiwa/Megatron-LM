@@ -22,8 +22,8 @@ import torch
 class PrefetchQueue:
     """Keep up to `depth` buffers allocated ahead of their consumer.
 
-    A key has at most one waiting buffer. Seeing that key again while its
-    buffer is still waiting is a bug. `release` drops buffers still waiting.
+    A key has at most one waiting buffer. Another occurrence of that key waits
+    until the buffer is taken. `release` drops buffers still waiting.
     """
 
     def __init__(
@@ -39,17 +39,20 @@ class PrefetchQueue:
         self._allocate = allocate
         self._stream = stream
         self._ready = {}
+        self._pending = None
 
     def prefetch(self) -> None:
-        """Allocate until `depth` buffers are waiting or the sequence ends."""
+        """Allocate until `depth` buffers are waiting or the next key already is."""
         stream = self._stream
         with torch.cuda.stream(stream):
             while len(self._ready) < self._depth:
-                key = next(self._keys, None)
+                key = self._pending if self._pending is not None else next(self._keys, None)
                 if key is None:
                     break
                 if key in self._ready:
-                    raise RuntimeError("A prefetch key already has a waiting buffer.")
+                    self._pending = key
+                    break
+                self._pending = None
                 self._ready[key] = (self._allocate(key), stream.record_event())
 
     def take(self, key, consumer: torch.cuda.Stream):
