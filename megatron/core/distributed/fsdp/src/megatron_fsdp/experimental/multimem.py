@@ -97,10 +97,10 @@ def reduce_aligned(handle, src: torch.Tensor, out: torch.Tensor, start: int) -> 
     """
     elem = src.element_size()
     per_vec = _VECTOR_BYTES // elem
-    peer = (handle.rank + 1) % handle.world_size
-    window_offset = handle.get_buffer(peer, (1,), src.dtype, 0).data_ptr()
-    window_offset -= handle.buffer_ptrs[peer]
-    address = handle.multicast_ptr + window_offset + start * elem
+    # multicast_ptr points at src's storage; add src's view offset and start, as in
+    # comm_utils._multicast_to_peers.
+    view_offset = src.data_ptr() - src.untyped_storage().data_ptr()
+    address = handle.multicast_ptr + view_offset + start * elem
     n = out.numel()
     lo = min(n, (-address % _VECTOR_BYTES) // elem)
     nvec = (n - lo) // per_vec

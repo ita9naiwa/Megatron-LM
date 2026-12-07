@@ -1303,6 +1303,48 @@ def test_reduce_scatter_uneven_staged_sums_each_peer_range(distributed_setup, te
     torch.testing.assert_close(sharded_buffer.local_buffer, expected.local_buffer, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("read", ["multimem", "pull_from_peers"])
+def test_symmetric_peer_reads_from_view_sum_own_range(distributed_setup, read):
+    """Both direct reduce-scatter paths sum this rank's range of ``src``, a view inside a
+    larger symmetric tensor.
+
+    Rank r owns 64 * r elements, so rank 0's range is empty; values differ by position, so
+    reading from a shifted address changes the sum.
+    """
+    if distributed_setup.world_size < 2:
+        pytest.skip("Requires at least 2 ranks.")
+
+    device, rank, world = (
+        distributed_setup.device,
+        distributed_setup.rank,
+        distributed_setup.world_size,
+    )
+    mesh = init_device_mesh(device.type, (world,))
+    sizes = [64 * r for r in range(world)]
+    start, numel, pad = sum(sizes[:rank]), sizes[rank], 5
+    with _allocation_scope(distributed_setup, mesh, True):
+        base = torch.full((pad + sum(sizes) + pad,), -1000.0, device=device)
+    src = base.narrow(0, pad, sum(sizes))
+    src.copy_(torch.arange(1, sum(sizes) + 1, dtype=torch.float32, device=device) * (rank + 1))
+    handle = symm_mem.rendezvous(src, group=mesh.get_group(0).group_name)
+    if read == "multimem" and not comm_utils.multimem.supports(handle, src.dtype):
+        pytest.skip("Requires Triton and NVLS multicast.")
+    out = torch.full((numel,), -1.0, device=device)
+
+    handle.barrier(channel=0)
+    if read == "multimem":
+        lo, hi = comm_utils.multimem.reduce_aligned(handle, src, out, start)
+    else:
+        out.copy_(comm_utils._pull_from_peers(handle, numel, src, start).sum(dim=0))
+        lo, hi = 0, numel
+    handle.barrier(channel=0)
+
+    assert hi > lo or not numel
+    expected = torch.arange(start + 1, start + numel + 1, dtype=torch.float32)
+    expected *= world * (world + 1) // 2
+    torch.testing.assert_close(out[lo:hi], expected[lo:hi].to(out), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("send", ["multicast", "copy_to_peers"])
 def test_symmetric_peer_writes_into_view_keep_surrounding_data(distributed_setup, send):
     """Both direct paths write each shard into ``out``, a view inside a larger symmetric

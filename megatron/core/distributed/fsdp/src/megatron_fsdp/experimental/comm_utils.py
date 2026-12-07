@@ -182,8 +182,10 @@ def _pull_from_peers(handle, numel: int, src: torch.Tensor, start: int) -> torch
     """
     parts = src.new_empty((handle.world_size, numel))
     if numel:
+        # get_buffer() offsets count from the window start, as in _copy_to_peers.
+        offset = handle.offset // src.element_size() + _view_offset(src) + start
         for peer in range(handle.world_size):
-            parts[peer].copy_(handle.get_buffer(peer, (numel,), src.dtype, start))
+            parts[peer].copy_(handle.get_buffer(peer, (numel,), src.dtype, offset))
     return parts
 
 
