@@ -162,7 +162,8 @@ class DistributedInitConfig:
 
     sharp_enabled_group: Literal["dp", "dp_replica"] | None = None
     """IB SHARP can be enabled from only one communication group.
-    By default, it is enabled from dp group if not specified and use_sharp=True.
+    By default, it is enabled on `dp_replica` when using multiple distributed optimizer
+    instances (HSDP / partial DistOpt) and on `dp` otherwise when `use_sharp=True`.
     Available options: [dp, dp_replica]
     """
 

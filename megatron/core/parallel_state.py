@@ -35,7 +35,7 @@ import logging
 import os
 import warnings
 from datetime import timedelta
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -267,9 +267,173 @@ def get_nccl_options(pg_name, nccl_comm_cfgs):
                     f"net_name ({nccl_options.config.net_name}) is not supported."
                     f"Accepted values: 'IB' or 'socket'."
                 )
+        if "collnet_enable" in nccl_comm_cfgs[pg_name]:
+            config = getattr(nccl_options, "config", None)
+            if config is not None and hasattr(config, "collnet_enable"):
+                config.collnet_enable = int(nccl_comm_cfgs[pg_name]["collnet_enable"])
+            else:
+                logger.warning(
+                    "ProcessGroupNCCL.Options.config.collnet_enable is unavailable in this "
+                    "PyTorch build; ignoring collnet_enable for %s.",
+                    pg_name,
+                )
         return nccl_options
     else:
         return None
+
+
+def _get_sharp_nccl_options(pg_name: str, nccl_comm_cfgs: Dict) -> Tuple[Optional[object], bool]:
+    """Build per-PG ProcessGroupNCCL.Options with CollNet/SHARP enabled, or fall back cleanly."""
+    fallback_options = get_nccl_options(pg_name, nccl_comm_cfgs)
+    pg_nccl = getattr(torch.distributed, "ProcessGroupNCCL", None)
+    options_cls = getattr(pg_nccl, "Options", None)
+    if options_cls is None:
+        logger.warning(
+            "ProcessGroupNCCL.Options is unavailable; falling back to standard P2P/NCCL "
+            "options without SHARP for %s.",
+            pg_name,
+        )
+        return fallback_options, False
+
+    sharp_options = (
+        get_nccl_options(pg_name, nccl_comm_cfgs) if pg_name in nccl_comm_cfgs else options_cls()
+    )
+    if sharp_options is None:
+        sharp_options = options_cls()
+
+    config = getattr(sharp_options, "config", None)
+    if config is None or not hasattr(config, "collnet_enable"):
+        logger.warning(
+            "ProcessGroupNCCL.Options.config.collnet_enable is unavailable in this PyTorch "
+            "build; falling back to standard P2P/NCCL options without SHARP for %s.",
+            pg_name,
+        )
+        return fallback_options, False
+
+    try:
+        config.collnet_enable = 1
+    except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
+        logger.warning(
+            "Failed to set ProcessGroupNCCL.Options.config.collnet_enable=1 for %s (%s); "
+            "falling back to standard P2P/NCCL options without SHARP.",
+            pg_name,
+            exc,
+        )
+        return fallback_options, False
+
+    return sharp_options, True
+
+
+def _destroy_failed_sharp_groups(groups: List[torch.distributed.ProcessGroup]) -> None:
+    """Remove failed SHARP candidate process groups from global tracking and c10d."""
+    global _global_process_group_list
+    world = getattr(torch.distributed.distributed_c10d, "_world", None)
+    pg_map = getattr(world, "pg_map", None)
+    for group in reversed(groups):
+        if _global_process_group_list is not None and group in _global_process_group_list:
+            _global_process_group_list.remove(group)
+        if pg_map is not None and group in pg_map:
+            try:
+                torch.distributed.destroy_process_group(group)
+            except Exception:
+                pass
+
+
+def _create_groups_with_sharp_fallback(
+    rank: int,
+    rank_groups: List[List[int]],
+    pg_name: str,
+    nccl_comm_cfgs: Dict,
+    timeout: timedelta,
+    group_desc: str,
+    enable_sharp: bool,
+) -> Optional[torch.distributed.ProcessGroup]:
+    """Create process groups, scoping per-PG IB SHARP to the target group with P2P fallback."""
+    if enable_sharp:
+        sharp_pg_options, sharp_supported = _get_sharp_nccl_options(pg_name, nccl_comm_cfgs)
+        if sharp_supported:
+            if rank == 0:
+                logger.info(
+                    "Enabling per-process-group IB SHARP (collnet_enable=1) on %s (%s). "
+                    "If SHARP resources are unavailable, initialization falls back to "
+                    "standard P2P/NCCL.",
+                    group_desc,
+                    pg_name,
+                )
+            created_sharp_groups: List[torch.distributed.ProcessGroup] = []
+            member_group = None
+            created_all_groups = False
+            sharp_failed = False
+            sharp_error: Optional[Exception] = None
+            non_member = getattr(
+                getattr(torch.distributed, "GroupMember", None), "NON_GROUP_MEMBER", None
+            )
+            try:
+                for sub_ranks in rank_groups:
+                    group = create_group(
+                        sub_ranks,
+                        timeout=timeout,
+                        pg_options=sharp_pg_options,
+                        group_desc=group_desc,
+                    )
+                    if group is not None and group != non_member:
+                        created_sharp_groups.append(group)
+                    if rank in sub_ranks:
+                        member_group = group
+                created_all_groups = True
+
+                # PyTorch lazily initializes NCCL communicators on first collective.
+                # Force eager initialization so CollNet/SHARP setup is validated and can
+                # cleanly fall back to standard P2P NCCL if SHARP initialization fails.
+                if member_group is not None:
+                    if torch.cuda.is_available():
+                        torch.distributed.barrier(
+                            group=member_group, device_ids=[torch.cuda.current_device()]
+                        )
+                        torch.cuda.synchronize()
+                    else:
+                        torch.distributed.barrier(group=member_group)
+            except Exception as exc:
+                sharp_failed = True
+                sharp_error = exc
+
+            if (
+                created_all_groups
+                and len(rank_groups) > 1
+                and isinstance(member_group, torch.distributed.ProcessGroup)
+            ):
+                flag_device = (
+                    torch.device("cuda", torch.cuda.current_device())
+                    if torch.cuda.is_available() and torch.distributed.get_backend() == "nccl"
+                    else torch.device("cpu")
+                )
+                fail_flag = torch.tensor(
+                    [1 if sharp_failed else 0], dtype=torch.int32, device=flag_device
+                )
+                torch.distributed.all_reduce(fail_flag, op=torch.distributed.ReduceOp.MAX)
+                sharp_failed = bool(fail_flag.item() > 0)
+
+            if not sharp_failed:
+                return member_group
+
+            _destroy_failed_sharp_groups(created_sharp_groups)
+            logger.warning(
+                "Per-process-group SHARP/CollNet initialization failed for %s (%s)%s; "
+                "falling back to standard P2P/NCCL communicator options.",
+                group_desc,
+                pg_name,
+                f": {sharp_error}" if sharp_error is not None else "",
+            )
+
+    fallback_pg_options = get_nccl_options(pg_name, nccl_comm_cfgs)
+    member_group = None
+    for sub_ranks in rank_groups:
+        group = create_group(
+            sub_ranks, timeout=timeout, pg_options=fallback_pg_options, group_desc=group_desc
+        )
+        if rank in sub_ranks:
+            member_group = group
+    return member_group
 
 
 def update_pg_timeout(
@@ -496,7 +660,6 @@ def create_hierarchical_groups(
                     sub_ranks,
                     timeout=timeout,
                     backend="gloo",
-                    pg_options=pg_options[level],
                     group_desc=f"HIERARCHICAL_{group_desc}_GLOO_L{level}",
                 )
             else:
@@ -866,7 +1029,8 @@ def initialize_model_parallel(
         sharp_enabled_group (str, default = None):
             Specify which communicator group should use SHARP communication.
             This option is only valid when use_sharp is True.
-            By default (None), it is enabled from dp group.
+            By default (None), it is enabled on dp_replica when using multiple
+            distributed optimizer instances (HSDP / partial DistOpt) and on dp otherwise.
             Available options (choose one): [dp, dp_replica]
 
         expert_num_distributed_optimizer_instances (int, default = None):
@@ -906,23 +1070,24 @@ def initialize_model_parallel(
     if expert_num_distributed_optimizer_instances is None:
         expert_num_distributed_optimizer_instances = num_distributed_optimizer_instances
 
-    # NCCL restricts IB SHARP usage to a single communicator group—the first one created
-    # with NCCL_COLLNET_ENABLE=1. After this group is created, NCCL_COLLNET_ENABLE must be
-    # set to 0 for subsequent groups.
-    if "NCCL_COLLNET_ENABLE" in os.environ:
-        del os.environ["NCCL_COLLNET_ENABLE"]
-
+    has_outer_dp_instances = (
+        max(num_distributed_optimizer_instances, expert_num_distributed_optimizer_instances) > 1
+    )
     if use_sharp:
         if sharp_enabled_group is None:
-            # By default, SHARP is enabled from dp group.
-            sharp_enabled_group = "dp"
+            # Scope IB SHARP to the outer DP (dp_replica) group under HSDP / partial DistOpt,
+            # and to the dp group otherwise.
+            sharp_enabled_group = "dp_replica" if has_outer_dp_instances else "dp"
         else:
             # Currently, only dp and dp_replica groups are supported for SHARP.
             assert sharp_enabled_group in ["dp", "dp_replica"], "Invalid sharp_enabled_group"
             if sharp_enabled_group == "dp_replica":
                 assert (
-                    expert_num_distributed_optimizer_instances > 1
-                ), "dp_replica group requires expert_num_distributed_optimizer_instances > 1"
+                    has_outer_dp_instances
+                ), (
+                    "dp_replica group requires num_distributed_optimizer_instances > 1 "
+                    "or expert_num_distributed_optimizer_instances > 1"
+                )
     else:
         assert (
             sharp_enabled_group is None
@@ -1118,24 +1283,18 @@ def initialize_model_parallel(
     if gtp_remat_size > 1:
         create_gloo_process_groups = False
 
-    # Set NCCL_COLLNET_ENABLE to 1 to enable SHARP for the dp group.
-    if sharp_enabled_group == "dp":
-        os.environ["NCCL_COLLNET_ENABLE"] = "1"
-
-    # In case of using SHARP, the dp-cp group requires to use NCCL COLLNET feature.
-    # Due to the hardware limitation, only the initially created communication group
-    # is eligible for using the NCCL COLLNET feature.
-    # Therefore, dp-cp group, which potentially requires SHARP-enablement,
-    # need to be created before all the other groups
     global _WEIGHT_REPLICA_RANK_SETS
     _WEIGHT_REPLICA_RANK_SETS = weight_replica_rank_sets
+    _DATA_PARALLEL_GROUP_WITH_CP = _create_groups_with_sharp_fallback(
+        rank=rank,
+        rank_groups=weight_replica_rank_sets,
+        pg_name="dp_cp",
+        nccl_comm_cfgs=nccl_comm_cfgs,
+        timeout=timeout,
+        group_desc="DATA_PARALLEL_GROUP_WITH_CP",
+        enable_sharp=(sharp_enabled_group == "dp"),
+    )
     for ranks_with_cp in weight_replica_rank_sets:
-        group_with_cp = create_group(
-            ranks_with_cp,
-            timeout=timeout,
-            pg_options=get_nccl_options("dp_cp", nccl_comm_cfgs),
-            group_desc="DATA_PARALLEL_GROUP_WITH_CP",
-        )
         if create_gloo_process_groups:
             group_with_cp_gloo = create_group(
                 ranks_with_cp,
@@ -1146,7 +1305,6 @@ def initialize_model_parallel(
         else:
             group_with_cp_gloo = None
         if rank in ranks_with_cp:
-            _DATA_PARALLEL_GROUP_WITH_CP = group_with_cp
             _DATA_PARALLEL_GROUP_WITH_CP_GLOO = group_with_cp_gloo
             _DATA_PARALLEL_GLOBAL_RANKS_WITH_CP = ranks_with_cp
 
@@ -1181,30 +1339,6 @@ def initialize_model_parallel(
         else:
             _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = _DATA_PARALLEL_GROUP_WITH_CP
             _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO = _DATA_PARALLEL_GROUP_WITH_CP_GLOO
-
-    # Apply SHARP to the dp group.
-    if sharp_enabled_group == "dp":
-        if rank == 0:
-            logger.info(
-                "The number of process groups to use SHARP with depends on the type "
-                "of the network switch. Nvidia QM1 switch supports SAHRP up to 8 "
-                "process groups and QM2 supports up to 256 process groups. We apply "
-                "SHARP to the communications of the data-parallel domain. If the "
-                "number of data-parallel process groups is larger than the max "
-                "process groups that the network switch supports, the communication "
-                "will fall back to non-SHARP operators. To enable SHARP, "
-                "`#SBATCH_NETWORK=sharp` should be set in the sbatch script."
-            )
-        # PyTorch is performing lazy initialization of the communicator group.
-        # Therefore, we need to perform a nccl call to ensure that the communicator group is created.
-        torch.distributed.barrier(
-            group=get_data_parallel_group(with_context_parallel=True, with_gtp_remat=False),
-            device_ids=[torch.cuda.current_device()],
-        )
-        torch.cuda.synchronize()
-        # Set `NCCL_COLLNET_ENABLE=0` to restrict SHARP application to the dp group.
-        if "NCCL_COLLNET_ENABLE" in os.environ:
-            del os.environ["NCCL_COLLNET_ENABLE"]
 
     if dynamic_context_parallel:
         global _DYNAMIC_DP_CP_GROUPS
@@ -1692,6 +1826,7 @@ def initialize_model_parallel(
     # Gloo only on the non-EGTP path (EGTP + Gloo out of scope; the EGTP optimizer uses DCP).
     if expert_gtp_remat_size > 1:
         create_gloo_process_groups = False
+    inter_ep_dp_rank_sets = []
     for ranks in expert_decoder_rank_generator.get_ranks("dp"):
         group = create_group(
             ranks,
@@ -1710,47 +1845,48 @@ def initialize_model_parallel(
             _EXPERT_DATA_PARALLEL_GROUP_GLOO = group_gloo
 
         if expert_num_distributed_optimizer_instances > 1:
-            # Create groups for Partial DistOpt, one for intra-partial DP domain
-            # Another for inter-partial DP domain
-
-            # Set NCCL_COLLNET_ENABLE to 1 to enable SHARP for the dp_replica group.
-            if sharp_enabled_group == "dp_replica":
-                os.environ["NCCL_COLLNET_ENABLE"] = "1"
-            hierarchical_groups, hierarchical_groups_gloo = create_hierarchical_groups(
-                rank,
-                ranks,
-                [
-                    intra_partial_expert_data_parallel_size,
-                    expert_num_distributed_optimizer_instances,
-                ],
-                create_gloo_process_groups=create_gloo_process_groups,
-                pg_options=[
-                    get_nccl_options("intra_ep_dp", nccl_comm_cfgs),
-                    get_nccl_options("inter_ep_dp", nccl_comm_cfgs),
-                ],
-                timeout=timeout,
-                group_desc="EXPERT_DATA_PARALLEL_GROUP",
-            )
-            if rank in ranks:
-                _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = hierarchical_groups[0]
-                _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = hierarchical_groups_gloo[0]
-                _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = hierarchical_groups[1]
-
-            if sharp_enabled_group == "dp_replica":
-                # PyTorch is performing lazy initialization of the communicator group.
-                # Therefore, we need to perform a nccl call to ensure that the communicator group is created.
-                if _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP is not None:
-                    torch.distributed.barrier(
-                        group=_INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP,
-                        device_ids=[torch.cuda.current_device()],
+            # Create intra-partial expert DP groups without CollNet/SHARP; collect
+            # inter-instance (outer DP / dp_replica) rank sets for scoped SHARP setup below.
+            for i in range(expert_num_distributed_optimizer_instances):
+                intra_partial_ep_dp_ranks = ranks[
+                    (i * intra_partial_expert_data_parallel_size) : (
+                        (i + 1) * intra_partial_expert_data_parallel_size
                     )
-                    torch.cuda.synchronize()
-                # Set NCCL_COLLNET_ENABLE to 0 to restrict SHARP application to the dp_replica group.
-                if "NCCL_COLLNET_ENABLE" in os.environ:
-                    del os.environ["NCCL_COLLNET_ENABLE"]
+                ]
+                intra_partial_ep_dp_group = create_group(
+                    intra_partial_ep_dp_ranks,
+                    timeout=timeout,
+                    pg_options=get_nccl_options("intra_ep_dp", nccl_comm_cfgs),
+                    group_desc="INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP",
+                )
+                if create_gloo_process_groups:
+                    intra_partial_ep_dp_group_gloo = create_group(
+                        intra_partial_ep_dp_ranks,
+                        timeout=timeout,
+                        backend="gloo",
+                        group_desc="INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO",
+                    )
+                else:
+                    intra_partial_ep_dp_group_gloo = None
+                if rank in intra_partial_ep_dp_ranks:
+                    _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = intra_partial_ep_dp_group
+                    _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = intra_partial_ep_dp_group_gloo
+            for offset in range(intra_partial_expert_data_parallel_size):
+                inter_ep_dp_rank_sets.append(ranks[offset::intra_partial_expert_data_parallel_size])
         else:
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = _EXPERT_DATA_PARALLEL_GROUP
             _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_GLOO = _EXPERT_DATA_PARALLEL_GROUP_GLOO
+
+    if expert_num_distributed_optimizer_instances > 1:
+        _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = _create_groups_with_sharp_fallback(
+            rank=rank,
+            rank_groups=inter_ep_dp_rank_sets,
+            pg_name="inter_ep_dp",
+            nccl_comm_cfgs=nccl_comm_cfgs,
+            timeout=timeout,
+            group_desc="INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP",
+            enable_sharp=(sharp_enabled_group == "dp_replica"),
+        )
     # Full expert data-distribution group: spans gtp_remat explicitly. Used only
     # where distinct-data distribution matters; no Gloo. Aliases the default when EGTP is inactive.
     global _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT
@@ -1781,17 +1917,23 @@ def initialize_model_parallel(
     if num_distributed_optimizer_instances == expert_num_distributed_optimizer_instances:
         _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
     elif num_distributed_optimizer_instances > 1:
-        for ranks_with_cp in weight_replica_rank_sets:
-            for offset in range(intra_partial_data_parallel_size):
-                inter_ranks = ranks_with_cp[offset::intra_partial_data_parallel_size]
-                group = create_group(
-                    inter_ranks,
-                    timeout=timeout,
-                    pg_options=get_nccl_options("inter_ep_dp", nccl_comm_cfgs),
-                    group_desc="INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
-                )
-                if rank in inter_ranks:
-                    _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = group
+        inter_dp_rank_sets = [
+            ranks_with_cp[offset::intra_partial_data_parallel_size]
+            for ranks_with_cp in weight_replica_rank_sets
+            for offset in range(intra_partial_data_parallel_size)
+        ]
+        _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = _create_groups_with_sharp_fallback(
+            rank=rank,
+            rank_groups=inter_dp_rank_sets,
+            pg_name="inter_ep_dp",
+            nccl_comm_cfgs=nccl_comm_cfgs,
+            timeout=timeout,
+            group_desc="INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
+            enable_sharp=(
+                sharp_enabled_group == "dp_replica"
+                and expert_num_distributed_optimizer_instances <= 1
+            ),
+        )
 
     # build the intra distributed optimizer instance group
     global _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
