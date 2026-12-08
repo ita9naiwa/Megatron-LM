@@ -138,7 +138,9 @@ def test_recorded_execution_order(distributed_setup):
         ExecutionEvent(model.second, ExecutionEventKind.PRE_FORWARD),
         ExecutionEvent(model, ExecutionEventKind.PRE_BACKWARD),
         ExecutionEvent(model.second, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(model.second, ExecutionEventKind.POST_ACCUMULATE_GRAD),
         ExecutionEvent(model.first, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(model.first, ExecutionEventKind.POST_ACCUMULATE_GRAD),
     ]
 
     def check_prefetched(layer, _args):

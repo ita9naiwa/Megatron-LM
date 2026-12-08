@@ -129,12 +129,17 @@ def test_shared_context_across_virtual_pipeline_chunks(
 
     assert context.prefetch_order is PrefetchOrder.RECORDED
     inputs = torch.ones(2, 16, device=device, dtype=torch.bfloat16)
+    backward_events = []
+    for chunk in reversed(wrapped_chunks):
+        backward_events.append(
+            ExecutionEvent(chunk.module, ExecutionEventKind.PRE_BACKWARD)
+        )
+        backward_events.append(
+            ExecutionEvent(chunk.module, ExecutionEventKind.POST_ACCUMULATE_GRAD)
+        )
     expected = (
         [ExecutionEvent(chunk.module, ExecutionEventKind.PRE_FORWARD) for chunk in wrapped_chunks]
-        + [
-            ExecutionEvent(chunk.module, ExecutionEventKind.PRE_BACKWARD)
-            for chunk in reversed(wrapped_chunks)
-        ]
+        + backward_events
     ) * 2
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
         for _iteration in range(2):

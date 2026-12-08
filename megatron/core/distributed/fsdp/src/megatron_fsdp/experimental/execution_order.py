@@ -25,13 +25,16 @@ from .phase import Phase
 
 
 class ExecutionEventKind(Enum):
-    """Hooks recorded in the weight-prefetch trace."""
+    """Hooks recorded on one execution trace."""
 
     PRE_FORWARD = auto()
     """This module is about to run forward."""
 
     PRE_BACKWARD = auto()
     """This module is about to run backward."""
+
+    POST_ACCUMULATE_GRAD = auto()
+    """This module has accumulated its parameter gradients."""
 
 
 class ExecutionEvent(NamedTuple):

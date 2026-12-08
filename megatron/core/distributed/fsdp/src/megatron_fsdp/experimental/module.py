@@ -359,6 +359,9 @@ class FsdpModule:
         for next_event in order.successors():
             if prefetch_size is not None and prefetched_size >= prefetch_size:
                 break
+            # Gradient hooks share this trace. Weight prefetch only follows weight hooks.
+            if next_event.kind is ExecutionEventKind.POST_ACCUMULATE_GRAD:
+                continue
             fsdp_module = cast(FsdpModule, next_event.module)
             fsdp_module._unshard_parameter_groups(next_event.phase())
             if prefetch_size is None:
@@ -469,7 +472,23 @@ class FsdpModule:
 
     def post_accumulate_grad(self) -> None:
         """Pack completed gradients and immediately launch their reductions."""
-        self.context.validate_grad_sync()
+        context = self.context
+        event = ExecutionEvent(
+            cast(nn.Module, self), ExecutionEventKind.POST_ACCUMULATE_GRAD
+        )
+        if context.is_recording_execution_order:
+            context.execution_order.append(event)
+        elif context.prefetch_order is PrefetchOrder.RECORDED:
+            # The next PR schedules reduce-scatter input allocation from this hook.
+            # This step only keeps the recorded cursor aligned with the hook.
+            order = context.execution_order
+            if order.peek() != event:
+                raise RuntimeError(
+                    "FSDP module calls diverged from the expected execution order "
+                    f"at position {order.position}: expected {order.peek()}, got {event}."
+                )
+            order.advance()
+        context.validate_grad_sync()
         self._reduce_gradient_groups()
         if self._has_delayed_weight_gradients():
             # The last delayed gradient is packed, so TE no longer needs the full bindings.

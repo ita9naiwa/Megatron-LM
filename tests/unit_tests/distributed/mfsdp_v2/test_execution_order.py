@@ -24,7 +24,9 @@ def test_cursor_wraps_across_weight_hooks():
         ExecutionEvent(second, ExecutionEventKind.PRE_FORWARD),
         ExecutionEvent(first, ExecutionEventKind.PRE_BACKWARD),
         ExecutionEvent(second, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(second, ExecutionEventKind.POST_ACCUMULATE_GRAD),
         ExecutionEvent(first, ExecutionEventKind.PRE_BACKWARD),
+        ExecutionEvent(first, ExecutionEventKind.POST_ACCUMULATE_GRAD),
     ]
     order = ExecutionOrder(events)
     for _ in range(2):
