@@ -43,8 +43,9 @@ class ExecutionEvent(NamedTuple):
     module: nn.Module
     kind: ExecutionEventKind
 
+    @property
     def phase(self) -> Phase:
-        """Return the parameter phase gathered for this hook."""
+        """Parameter phase gathered for this hook."""
         if self.kind is ExecutionEventKind.PRE_FORWARD:
             return Phase.FORWARD
         if self.kind is ExecutionEventKind.PRE_BACKWARD:

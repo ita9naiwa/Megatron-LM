@@ -358,7 +358,7 @@ class FsdpModule:
             if next_event.kind is ExecutionEventKind.POST_ACCUMULATE_GRAD:
                 continue
             fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module._unshard_parameter_groups(next_event.phase())
+            fsdp_module._unshard_parameter_groups(next_event.phase)
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
