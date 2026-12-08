@@ -191,7 +191,6 @@ class FsdpContext:
         if not self._recording_execution_order:
             for root in reversed(list(self._roots)):
                 _collect_backward_order(root, registered_modules, self.execution_order)
-            self._install_weight_prefetch_plan()
 
         self._registered_modules.clear()
         self.parameter_to_owner = None
@@ -297,13 +296,6 @@ class FsdpContext:
         if not self._recording_execution_order and self.execution_order.position != 0:
             raise RuntimeError("FSDP execution ended before the recorded order was complete.")
         self._recording_execution_order = False
-        self._install_weight_prefetch_plan()
-
-    def _install_weight_prefetch_plan(self) -> None:
-        """Select each slot's weight-prefetch actions from the completed trace."""
-        from .module import install_weight_prefetch_plan
-
-        install_weight_prefetch_plan(self.execution_order)
 
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
