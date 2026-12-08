@@ -339,9 +339,11 @@ class PretrainConfigContainer(ConfigContainerBase):
 
     @staticmethod
     def upgrade_cfg_dict(section: dict) -> dict:
-        """Drop the `rl` section of a document saved while this container carried it
-        (``sanitize_dataclass_config`` hook)."""
-        return {key: value for key, value in section.items() if key != "rl"}
+        """Drop the algorithm sections (`rl`, `distillation`, `offline_distillation`) of a
+        document saved while this container carried them (``sanitize_dataclass_config`` hook).
+        They are sections of the run's `AlgorithmConfigContainer` now."""
+        retired = ("rl", "distillation", "offline_distillation")
+        return {key: value for key, value in section.items() if key not in retired}
 
     mixed_precision: MixedPrecisionConfig | str | None = None
     """Convenience config coordinating model, optimizer, and DDP precision, or a registered recipe name."""
