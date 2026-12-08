@@ -80,6 +80,14 @@ class ExecutionOrder:
             if module is not None:
                 yield ExecutionEvent(module, kind)
 
+    def expect(self, event: ExecutionEvent) -> None:
+        """Raise when the cursor is not at ``event`` without advancing."""
+        if self.peek() != event:
+            raise RuntimeError(
+                "FSDP module calls diverged from the expected execution order "
+                f"at position {self.position}: expected {self.peek()}, got {event}."
+            )
+
     def peek(self, offset: int = 0) -> ExecutionEvent | None:
         """Read an event relative to the cursor without wrapping or advancing."""
         index = self._position + offset

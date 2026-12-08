@@ -37,6 +37,18 @@ def test_cursor_wraps_across_weight_hooks():
         assert order.position == 0
 
 
+def test_expect_rejects_a_different_event():
+    """The cursor check reports the position and leaves it unchanged."""
+    first, second = nn.Module(), nn.Module()
+    expected = ExecutionEvent(first, ExecutionEventKind.PRE_FORWARD)
+    order = ExecutionOrder([expected])
+    order.expect(expected)
+    assert order.position == 0
+    with pytest.raises(RuntimeError, match="position 0"):
+        order.expect(ExecutionEvent(second, ExecutionEventKind.PRE_BACKWARD))
+    assert order.peek() == expected
+
+
 def test_empty_order_can_be_populated():
     """Recording does not move the cursor, so replay starts at the first event."""
     order = ExecutionOrder()

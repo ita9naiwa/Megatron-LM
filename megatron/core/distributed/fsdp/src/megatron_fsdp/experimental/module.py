@@ -343,12 +343,7 @@ class FsdpModule:
                         f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
                     )
             order = self.context.execution_order
-            event = ExecutionEvent(cast(nn.Module, self), kind)
-            if order.peek() != event:
-                raise RuntimeError(
-                    "FSDP module calls diverged from the expected execution order "
-                    f"at position {order.position}: expected {order.peek()}, got {event}."
-                )
+            order.expect(ExecutionEvent(cast(nn.Module, self), kind))
             self._prefetch_parameter_groups(order, prefetch_size)
 
     def _prefetch_parameter_groups(
@@ -482,11 +477,7 @@ class FsdpModule:
             # The next PR schedules reduce-scatter input allocation from this hook.
             # This step only keeps the recorded cursor aligned with the hook.
             order = context.execution_order
-            if order.peek() != event:
-                raise RuntimeError(
-                    "FSDP module calls diverged from the expected execution order "
-                    f"at position {order.position}: expected {order.peek()}, got {event}."
-                )
+            order.expect(event)
             order.advance()
         context.validate_grad_sync()
         self._reduce_gradient_groups()
