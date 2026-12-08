@@ -1,5 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import copy
 import os
 from functools import partial
 
@@ -36,7 +37,7 @@ from megatron.training.argument_utils import (
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
 )
-from megatron.training.arguments import parse_and_validate_args
+from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
 from megatron.training.config import AlgorithmConfigContainer, RLConfig, RootConfigContainer
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import is_hybrid_model
@@ -46,6 +47,53 @@ stimer = StragglerDetector()
 import logging
 
 logging.basicConfig(level=logging.INFO, force=True)
+
+def _transformer_config_from_args(args):
+    """Build an RL run's transformer config from its arguments.
+
+    RL configures local CUDA graphs for the inference engine and switches them off around the
+    trainer's passes, so a full activation recomputation, which recomputes whole layers, never
+    covers a captured graph. TransformerConfig holds one cuda_graph_impl for the whole run and
+    refuses that pair. Here it is checked the way it runs: once as the trainer's passes see it
+    (the recomputation, no graphs) and once as the engine sees it (the graphs, no recomputation).
+
+    With --rl-training-cuda-graphs the graphs stay on in the trainer's passes: the pair is left
+    to TransformerConfig, which refuses it (and to RLConfig.validate_run, which says why).
+    """
+    if (
+        args.recompute_granularity != "full"
+        or args.cuda_graph_impl != "local"
+        or args.rl_training_cuda_graphs
+    ):
+        return core_transformer_config_from_args(args)
+
+    # The trainer's passes. Built for TransformerConfig's checks of the recomputation only.
+    trainer_args = copy.copy(args)
+    trainer_args.cuda_graph_impl = "none"
+    trainer_args.inference_cuda_graph_scope = None
+    core_transformer_config_from_args(trainer_args)
+
+    # The engine's passes. This is the run's config; the recomputation is set on it afterwards.
+    recompute_granularity = args.recompute_granularity
+    args.recompute_granularity = None
+    try:
+        config = core_transformer_config_from_args(args)
+    finally:
+        args.recompute_granularity = recompute_granularity
+    config.recompute_granularity = recompute_granularity
+    return config
+
+
+def _model_config_from_args(args):
+    """Build an RL run's model config from its arguments (see _transformer_config_from_args)."""
+    if is_hybrid_model(args):
+        return hybrid_config_from_args(
+            args, config=_transformer_config_from_args(args), vocab_size_from_tokenizer=True
+        )
+    # A YAML run takes its transformer config from the YAML file, not from these arguments.
+    config = _transformer_config_from_args(args) if args.yaml_cfg is None else None
+    return gpt_config_from_args(args, config=config, vocab_size_from_tokenizer=True)
+
 
 # define spiky loss as a variation of 20% or more
 SPIKY_LOSS_PERC = 0.2
@@ -367,10 +415,7 @@ if __name__ == "__main__":
         "--reset-attention-mask is not supported in RL training: "
         "the forward pass masks via PackedSeqParams and never consumes a dense attention mask."
     )
-    if is_hybrid_model(args):
-        model_cfg = hybrid_config_from_args(args, vocab_size_from_tokenizer=True)
-    else:
-        model_cfg = gpt_config_from_args(args, vocab_size_from_tokenizer=True)
+    model_cfg = _model_config_from_args(args)
     full_config = pretrain_cfg_container_from_args(args, model_cfg)
     # The run's root container: the training container (the run config the loop reads), the
     # rollout engine's deployment and the RL section, under the root type every process writes.

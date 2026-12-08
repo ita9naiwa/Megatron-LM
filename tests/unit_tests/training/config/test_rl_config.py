@@ -432,6 +432,11 @@ def test_validate_run_from_the_container_and_the_entry_point():
         with pytest.raises(ValueError, match="divisible by global_batch_size"):
             derived_run.finalize()
     assert not derived_run.inference._finalized
+    # --rl-rollout-only --no-load-optim used to leave the optimizer out; it is rejected now.
+    stateless = _pretrain_container()
+    stateless.train.train_iters, stateless.checkpoint.load_optim = 10, False
+    with pytest.raises(ValueError, match="add --rl-skip-optimizer"):
+        _rl_run(stateless, rl_rollout_only=True).validate()
 
     # Through the entry point: parsing with the RL group and validate_args both pass; the
     # containers built from args reject the run.
@@ -461,10 +466,46 @@ def test_validate_run_from_the_container_and_the_entry_point():
         assert args.no_load_optim  # --skip-train still coerces --no-load-optim with the RL group
         with pytest.raises(ValueError, match="--rl-rollout-only collects"):
             _root_from_args(args).validate()
+    # The retired spelling of that variant is rejected instead of building an optimizer.
     with patch("sys.argv", argv + ["--rl-rollout-only", "--no-load-optim"]):
         args = validate_args(parse_args(extra_args_provider=add_rl_args))
-    _root_from_args(args).validate()
-    assert args.rl_rollout_only and args.no_load_optim
+    with pytest.raises(ValueError, match="add --rl-skip-optimizer"):
+        _root_from_args(args).validate()
+    with patch("sys.argv", argv + ["--" + name.replace("_", "-") for name in SKIPS]):
+        args = validate_args(parse_args(extra_args_provider=add_rl_args))
+    # The options reach the launch arguments. validate_args does not parse the RL group: that
+    # the run builds no optimizer, and so loads no optimizer state, is the root container's to
+    # derive (test_checkpoint_ownership covers the derivation).
+    assert all(getattr(args, name) for name in SKIPS) and not args.no_load_optim
+    root = _root_from_args(args)
+    root.validate()
+    assert not root.builds_optimizer()
+
+
+def test_full_recompute_beside_the_engines_cuda_graphs():
+    """RL switches the engine's local CUDA graphs off around the trainer's passes, so
+    train_rl.py's config builder admits a full recomputation beside them, which
+    TransformerConfig refuses. With --rl-training-cuda-graphs the refusal stays."""
+    with patch("logging.basicConfig"):  # train_rl.py reconfigures the root logger on import
+        import train_rl
+
+    dp = int(os.environ.get("WORLD_SIZE", "1"))
+    argv = (
+        "test_rl_config.py --hybrid-layer-pattern M*- --hidden-size 128 --num-attention-heads 8 "
+        f"--micro-batch-size 1 --global-batch-size {2 * dp} --seq-length 32 "
+        f"--max-position-embeddings 32 --perform-rl-step --grpo-prompts-per-step {dp} "
+        "--grpo-group-size 2 --transformer-impl inference_optimized --normalization RMSNorm "
+        "--disable-bias-linear --cuda-graph-impl local "
+        "--recompute-granularity full --recompute-method uniform --recompute-num-layers 1"
+    ).split()
+    with patch("sys.argv", argv):
+        args = validate_args(parse_args(extra_args_provider=add_rl_args))
+    transformer = train_rl._model_config_from_args(args).transformer
+    assert (transformer.cuda_graph_impl, transformer.recompute_granularity) == ("local", "full")
+
+    args.rl_training_cuda_graphs = True
+    with pytest.raises(AssertionError, match="full recompute is only supported"):
+        train_rl._model_config_from_args(args)
 
 
 def test_entry_point_parse_leaves_the_section_to_the_container():

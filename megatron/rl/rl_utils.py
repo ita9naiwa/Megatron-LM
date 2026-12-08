@@ -855,6 +855,20 @@ def colocated_inference(
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
 
+    if optimizer is not None:
+        # An optimizer step leaves the overlapped parameter all-gathers to the next training
+        # forward. Finish them before the offload below, which takes away what some of them
+        # need. Once: neither the refit nor the inference mode repeats it.
+        with torch.no_grad(), nvtx_range("rl/synchronize-inference-parameters", time=True):
+            optimizer.prepare_model_params_for_param_sync()
+            for model_chunk in model:
+                # Non-overlapped gathers already completed in optimizer.step().
+                if (
+                    isinstance(model_chunk, DistributedDataParallel)
+                    and model_chunk.ddp_config.overlap_param_gather
+                ):
+                    model_chunk.start_param_sync(force_sync=True)
+
     if rl_cfg.rl_offload_optimizer_during_inference:
         with nvtx_range("rl/offload-optimizer-before-inference", time=True):
             if not rl_cfg.rl_training_cuda_graphs:
@@ -2752,11 +2766,11 @@ def prepare_data_for_update(
                         samples_ratio_per_step=samples_ratio_per_step,
                         num_bins_this_rank = len(packing_context.packed_trajs),
                         bin_seq_indices = packing_context.packing_info.bin_seq_indices,
-                        global_batch_size=cfg.train.global_batch_size,
-                        micro_batch_size=cfg.train.micro_batch_size,
-                        decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                        global_batch_size=train_cfg.global_batch_size,
+                        micro_batch_size=train_cfg.micro_batch_size,
+                        decrease_batch_size_if_needed=train_cfg.decrease_batch_size_if_needed,
                    )
-                    return get_microbatch_dataloader(len(packing_context.packed_trajs), cfg.train.micro_batch_size)
+                    return get_microbatch_dataloader(len(packing_context.packed_trajs), train_cfg.micro_batch_size)
                 # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
                 # As in sequence packing above, we need to reconfigure it too.
                 runtime_state.packing_context = None
@@ -2764,16 +2778,16 @@ def prepare_data_for_update(
                 reconfigure_num_microbatches_calculator(
                     rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
                     global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
-                    micro_batch_size=cfg.train.micro_batch_size,
-                    decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
+                    micro_batch_size=train_cfg.micro_batch_size,
+                    decrease_batch_size_if_needed=train_cfg.decrease_batch_size_if_needed,
                     data_parallel_size=mpu.get_data_parallel_world_size(),
                 )
                 data = TensorDataset(
                     compute_trajs, advantages, original_loss_mask, original_position_ids, *logprob_columns
                 )
-                return DataLoader(data, batch_size=cfg.train.micro_batch_size)
+                return DataLoader(data, batch_size=train_cfg.micro_batch_size)
 
-        if cfg.rl.rl_skip_trainer_logprobs:
+        if rl_cfg.rl_skip_trainer_logprobs:
             # No passes: the batch carries no log-probs.
             return RerunDataIterator(itertools.cycle(create_loader())), group_stats, example_groups
 
@@ -2874,21 +2888,7 @@ def prepare_data_for_update(
 
                     # Store packed inference logprobs in packing context
                     packing_context.packed_inference_logprobs = packed_inference_logprobs.cuda()
-            with nvtx_range("rl/create-dataloader", time=True):
-                # @vitalyk: This function also reconfigures the data loader to count the
-                # global_batch_size in the bins frame of reference.
-                # I think it will be a better design if we split the data loader creating and logic
-                # that reconfigures the microbatch calculator.
-
-                update_microbatch_calculator(
-                    samples_ratio_per_step=samples_ratio_per_step,
-                    num_bins_this_rank = len(packing_context.packed_trajs),
-                    bin_seq_indices = packing_context.packing_info.bin_seq_indices,
-                    global_batch_size=train_cfg.global_batch_size,
-                    micro_batch_size=train_cfg.micro_batch_size,
-                    decrease_batch_size_if_needed=train_cfg.decrease_batch_size_if_needed,
-               )
-                loader = get_microbatch_dataloader(len(packing_context.packed_trajs), train_cfg.micro_batch_size)
+            loader = create_loader()
         else:
             with nvtx_range("rl/align-inference-logprobs", time=True):
                 if inference_logprobs is not None:
@@ -2903,33 +2903,9 @@ def prepare_data_for_update(
                     # Nullify logprobs if not used in IS correction,
                     if not rl_cfg.rl_inference_logprobs_is_correction:
                         inference_logprobs = None
-            with nvtx_range("rl/create-dataloader", time=True):
-                # Because of multiturn, our batch sizes for non-sequence packed trajectories are not fixed anymore.
-                # As in sequence packing above, we need to reconfigure it too.
-                runtime_state.packing_context = None
-
-                reconfigure_num_microbatches_calculator(
-                    rank=torch.distributed.get_rank() if torch.distributed.is_initialized() else 0,
-                    global_batch_size=math.ceil(samples_ratio_per_step*total_rows),
-                    micro_batch_size=train_cfg.micro_batch_size,
-                    decrease_batch_size_if_needed=train_cfg.decrease_batch_size_if_needed,
-                    data_parallel_size=mpu.get_data_parallel_world_size(),
-                )
-
-                dataset_tensors = [
-                    compute_trajs,
-                    advantages,
-                    old_logprobs,
-                    original_loss_mask,
-                    original_position_ids,
-                    ref_logprobs,
-                ]
-                if is_correction and inference_logprobs is not None:
-                    dataset_tensors.append(inference_logprobs)
-                else:
-                    dataset_tensors.append(torch.zeros_like(old_logprobs))
-                data = TensorDataset(*dataset_tensors)
-                loader = DataLoader(data, batch_size=train_cfg.micro_batch_size)
+            if not is_correction or inference_logprobs is None:
+                inference_logprobs = torch.zeros_like(old_logprobs)
+            loader = create_loader(old_logprobs, ref_logprobs, inference_logprobs)
 
     return RerunDataIterator(itertools.cycle(loader)), group_stats, example_groups
 
@@ -3215,6 +3191,16 @@ def evaluate_rollouts(
         # Swap the training weights onto the inference model first.
         inf_core = unwrap_model(inference_model[0])
         _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
+        if optimizer is not None:
+            # The refit reads the training weights: finish their overlapped gathers first.
+            with torch.no_grad():
+                optimizer.prepare_model_params_for_param_sync()
+                for model_chunk in model:
+                    if (
+                        isinstance(model_chunk, DistributedDataParallel)
+                        and model_chunk.ddp_config.overlap_param_gather
+                    ):
+                        model_chunk.start_param_sync(force_sync=True)
         refit_inference_model(
             model, inference_model, get_args(), inference_container=inference_container
         )
@@ -3421,6 +3407,8 @@ def megatron_rl_inference_mode(
 
         if cuda_graph_impl != "none" and not rl_cfg.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, cuda_graph_impl)
+
+        torch.cuda.empty_cache()
 
         inference_interface = get_inference_interface(args, loop, model, inference_container)
         inference_interface.set_generation_epoch(train_state.iteration)

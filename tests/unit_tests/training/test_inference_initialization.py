@@ -252,7 +252,7 @@ def test_inference_distributed_initialization_without_training_fields(
     cfg = inference_cfg_container_from_args(args, build_model_config=False)
     monkeypatch.setattr(global_vars, "_GLOBAL_ROOT_CONFIG_CONTAINER", None)
     global_vars.set_run_config(cfg)
-    monkeypatch.setattr(initialize, "get_args", lambda: args)
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     monkeypatch.setattr(initialize, "initialize_runtime_services", Mock())
     monkeypatch.setattr(initialize, "setup_logging", Mock())
     monkeypatch.setattr(initialize, "print_rank_0", Mock())
@@ -282,7 +282,7 @@ def test_inference_rejects_training_tp_overlap_before_initialization(monkeypatch
     cfg = inference_cfg_container_from_args(args, build_model_config=False)
     monkeypatch.setattr(global_vars, "_GLOBAL_ROOT_CONFIG_CONTAINER", None)
     global_vars.set_run_config(cfg)
-    monkeypatch.setattr(initialize, "get_args", lambda: args)
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     distributed = Mock()
     monkeypatch.setattr(initialize, "_initialize_distributed", distributed)
     with pytest.raises(ValueError, match="fixed training user buffers"):

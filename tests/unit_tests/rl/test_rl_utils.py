@@ -163,18 +163,25 @@ def test_colocated_inference_finishes_param_gathers_before_the_offload(monkeypat
     optimizer.offload_to_cpu.side_effect = lambda: events.append("offload optimizer")
     rl_config = RLConfig(rl_offload_optimizer_during_inference=True)
     monkeypatch.setattr(rl_utils, "get_args", lambda: SimpleNamespace(cuda_graph_impl="none"))
-    monkeypatch.setattr(rl_utils, "get_run_config", lambda: SimpleNamespace(rl=rl_config))
+    monkeypatch.setattr(rl_utils, "get_rl_config", lambda: rl_config)
     monkeypatch.setattr(rl_utils, "get_train_state", MagicMock())
     monkeypatch.setattr(rl_utils, "get_nvtx_range", lambda: lambda *a, **k: nullcontext())
     monkeypatch.setattr(rl_utils, "get_asyncio_loop", MagicMock())
     monkeypatch.setattr(rl_utils, "unwrap_model", MagicMock())
     monkeypatch.setattr(rl_utils, "_maybe_prefetch_separate_inference_model_weights", MagicMock())
-    monkeypatch.setattr(rl_utils, "refit_inference_model", lambda *a: events.append("refit") or 1)
+    monkeypatch.setattr(
+        rl_utils, "refit_inference_model", lambda *a, **k: events.append("refit") or 1
+    )
     monkeypatch.setattr(rl_utils, "megatron_rl_inference_mode", inference_mode)
 
     with pytest.raises(Entered):
         rl_utils.colocated_inference(
-            model, ["inference"] if separate else None, optimizer, n_prompts=2, samples_per_group=1
+            model,
+            ["inference"] if separate else None,
+            optimizer,
+            n_prompts=2,
+            samples_per_group=1,
+            inference_container="deployment",
         )
     assert events == [
         "stage",
@@ -207,7 +214,7 @@ def test_setup_callback(
     calls = []
     args = SimpleNamespace()
     run_config = SimpleNamespace(validation=SimpleNamespace(skip_train=skip_train))
-    rl_config = SimpleNamespace(rl_rollout_only=rollout_only)
+    rl_config = RLConfig(rl_rollout_only=rollout_only, rl_skip_trainer_logprobs=skip_logprobs)
     monkeypatch.setattr(training_setup, "get_args", lambda: args)
     monkeypatch.setattr(training_setup, "get_run_config", lambda: run_config)
     monkeypatch.setattr(training_setup, "get_rl_config", lambda: rl_config)
@@ -228,6 +235,8 @@ def test_setup_callback(
         "reinitialize_grpo_microbatch_calculator",
         lambda *a: calls.append(("mb", a)),
     )
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: 0)
+    caplog.set_level("INFO", logger=training_setup.__name__)
     deployment = InferenceConfigContainer(
         model=None, checkpoint=CheckpointConfig(), inference=InferenceSetupConfig()
     )
@@ -238,7 +247,10 @@ def test_setup_callback(
     )
 
     loop_runs = not skip_train
+    loads_reference = loop_runs and not skip_logprobs
     expected = [("inference", (deployment, args, "config(chunk)", "type"))]
+    if loads_reference:
+        expected.append(("ref", (["chunk"], {"ckpt": 1}, args), {"rollout_only": rollout_only}))
     if loop_runs:
         expected.append(("mb", (args, 4)))
     assert calls == expected
@@ -342,7 +354,7 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
     rl_utils.evaluate_rollouts(
         model=["train"],
         inference_model=["inf"] if separate else None,
-        optimizer="optimizer",
+        optimizer=optimizer,
         inference_container="deployment",
         prefix="iteration 3 on validation set",
         iteration=3,
@@ -359,8 +371,9 @@ def test_evaluate_rollouts_refits_before_scoring(monkeypatch, separate):
         assert calls == [
             ("unwrap", "inf"),
             ("prefetch", inf_core, False),
+            "stage",  # the training weights' gathers finish before the refit reads them
             ("refit", ["train"], ["inf"], "args", "deployment"),
-            ("eval", (["inf"], "optimizer", 3), eval_kwargs),
+            ("eval", (["inf"], optimizer, 3), eval_kwargs),
         ]
     else:
         assert calls == [("eval", (["train"], optimizer, 3), eval_kwargs)]
@@ -950,22 +963,18 @@ class TestRLUtils:
         assert pretrain.ddp.grad_buffer_offload
 
     def test_rl_optimizer_offload_rejects_mxfp8_grad_buffer_aliasing(self):
-        args = self.create_test_args(
-            perform_rl_step=True,
-            rl_offload_optimizer_during_inference=True,
-            rl_training_cuda_graphs=False,
-            fp8_param_gather=True,
-            use_distributed_optimizer=True,
-            fp8="hybrid",
-            fp8_recipe="mxfp8",
-        )
-        pretrain = pretrain_cfg_container_from_args(args)
-        # Global setup validates the config, so introduce the invalid combination afterward.
-        pretrain.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
-        rl_run = _rl_run_config(args, pretrain)
+        # The MXFP8 parameter all-gather stages parameters in the gradient buffer, which the
+        # optimizer offload releases; validate_args derives the flag, so setup already rejects it.
         with pytest.raises(ValueError, match="parameters share the gradient-buffer storage"):
-            rl_run.validate()
-        assert not pretrain.ddp.grad_buffer_offload
+            self.create_test_args(
+                perform_rl_step=True,
+                rl_offload_optimizer_during_inference=True,
+                rl_training_cuda_graphs=False,
+                fp8_param_gather=True,
+                use_distributed_optimizer=True,
+                fp8="hybrid",
+                fp8_recipe="mxfp8",
+            )
 
     @pytest.mark.parametrize(
         "flag", ["--rl-submission-granularity", "--rl-consumption-granularity"]
@@ -1145,7 +1154,9 @@ class TestRLUtils:
         optimizer = MagicMock()
         optimizer.offload_to_cpu.side_effect = lambda: allocator.cached.append("optimizer")
 
-        with rl_utils.megatron_rl_inference_mode(model, optimizer, "none", True):
+        with rl_utils.megatron_rl_inference_mode(
+            model, optimizer, "none", True, inference_container=MagicMock()
+        ):
             interface.resume.assert_called_once_with()
         assert model[0].offload_grad_buffers.called and optimizer.offload_to_cpu.called
 

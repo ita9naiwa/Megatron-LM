@@ -293,7 +293,7 @@ def _resolve_deployment_vocab_size(training, deployment, build_tokenizer: bool) 
     resolve_tokenizer_vocab_size(deployment)
 
 
-def initialize_training_runtime_services(args: Namespace) -> None:
+def initialize_training_runtime_services(args: Namespace | None = None) -> None:
     """Initialize training-only services after the shared runtime services."""
     cfg = get_run_config()
     if cfg.train.step_batch_size_schedule is not None:

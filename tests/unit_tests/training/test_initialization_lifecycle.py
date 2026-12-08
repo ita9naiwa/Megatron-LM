@@ -2293,7 +2293,12 @@ def test_rl_entrypoint_leaves_runtime_setup_to_pretrain(
         RootConfigContainer,
     )
 
-    args = Namespace(reset_attention_mask=False, batch_invariant_mode=False)
+    args = Namespace(
+        reset_attention_mask=False,
+        batch_invariant_mode=False,
+        # A YAML run: the entrypoint leaves the transformer config to gpt_config_from_args.
+        yaml_cfg="rl.yaml",
+    )
     model = Mock()
     # The real RL callback derives its rollout interval from these batch values, and
     # the RL rules check the run against them (rollout-only needs a training horizon).

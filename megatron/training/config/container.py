@@ -343,6 +343,12 @@ class PretrainConfigContainer(ConfigContainerBase):
         (``sanitize_dataclass_config`` hook)."""
         return {key: value for key, value in section.items() if key != "rl"}
 
+    mixed_precision: MixedPrecisionConfig | str | None = None
+    """Convenience config coordinating model, optimizer, and DDP precision, or a registered recipe name."""
+
+    comm_overlap: CommOverlapConfig | None = None
+    """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -390,11 +396,6 @@ class PretrainConfigContainer(ConfigContainerBase):
     def get_batch_parallel_size(self) -> int:
         """Return independent batch partitions, including GTP batch shards but not CP."""
         return self.get_parallel_layout(self.get_model_world_size()).batch_parallel_size
-
-    def builds_optimizer(self) -> bool:
-        """Whether setup builds the optimizer and its DDP wrapper."""
-        rl_skips_optimizer = self.rl.perform_rl_step and self.rl.rl_skip_optimizer
-        return not (self.validation.skip_train or rl_skips_optimizer)
 
     def _optimizer_with_model_precision(self) -> OptimizerConfig:
         """Return an optimizer copy with authoritative model precision, without mutation."""
@@ -533,6 +534,12 @@ class PretrainConfigContainer(ConfigContainerBase):
 
     def validate(self) -> None:
         """Validate each section and the cross-config GTP and batch-size policies."""
+        # On its own, a training container builds no optimizer only under skip_train.
+        self._validate(builds_optimizer=not self.validation.skip_train)
+
+    def _validate(self, *, builds_optimizer: bool) -> None:
+        """`validate()`, told whether the run builds an optimizer: a root container knows of
+        algorithm sections that build none (`RootConfigContainer.builds_optimizer`)."""
         if self.model is None:
             raise ValueError("Training requires a model config")
         if getattr(self.model, "transformer", None) is None:
@@ -579,7 +586,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             effective_optim = replace(effective_optim, **dict.fromkeys(_FROZEN_OPTIMIZER_FLAGS, False))
         # Every optimizer check sees the policy that will run; the live config stays unchanged.
         effective = replace(effective, optimizer=effective_optim)
-        if not self.builds_optimizer():
+        if not builds_optimizer:
+            # No optimizer, no optimizer state to load: the load policy finalization derives.
             effective.checkpoint = replace(self.checkpoint, load_optim=False)
         ConfigContainerBase.validate(effective)
         # Config-only topology checks also run when validating a recipe off-cluster.
@@ -619,10 +627,10 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")
         if self.train.freeze_all_layers and transformer.freeze_base_model_for_mtp:
             raise ValueError("freeze_all_layers cannot be combined with freeze_base_model_for_mtp.")
-        self._resolve_batch_sizes()
+        effective._resolve_batch_sizes()
         effective._validate_ddp_config()
-        optimizer.validate_run(
-            ddp_config=self.ddp,
+        effective_optim.validate_run(
+            ddp_config=effective.ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
@@ -985,12 +993,26 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
-        # The conditions are validate_args', and the warning fires only when a value changes, so a
-        # CLI run, whose arguments validate_args already normalized, stays silent.
+        # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
+        # and optimizer precision settings are accurate for the rest of finalization.
+        if self.mixed_precision is not None:
+            self.mixed_precision = get_mixed_precision_config(self.mixed_precision)
+            self.mixed_precision.validate()
+            self.mixed_precision.setup(self.model, self.optimizer, self.ddp)
+        if self.comm_overlap is not None:
+            self.comm_overlap.data_parallel_size = self.get_data_parallel_size()
+            self.comm_overlap.finalize()
+            self.comm_overlap.setup(self.model, self.optimizer, self.ddp)
+            # DP-dependent defaults and overrides are now available to validators.
+            self.validate()
+
+        # Checkpoint derivations. The conditions are validate_args', and the warning fires only
+        # when a value changes, so a CLI run, whose arguments validate_args already normalized,
+        # stays silent.
         if self.checkpoint.ckpt_convert_format is not None:
             # A conversion run exits instead of training from random weights.
             self.checkpoint.exit_on_missing_checkpoint = True
-        if not self.builds_optimizer() and self.checkpoint.load_optim:
+        if self.validation.skip_train and self.checkpoint.load_optim:
             from megatron.training.utils import warn_rank_0
 
             warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
@@ -1044,8 +1066,6 @@ class PretrainConfigContainer(ConfigContainerBase):
                         f"cover one physical sample ({input_length})."
                     )
         batch_sizes = self._resolve_batch_sizes(self.get_batch_parallel_size())
-        # Resolve RNG and model settings before deriving optimizer precision.
-        super()._finalize()
         optimizer = self._optimizer_with_model_precision()
         changes = {
             name: (getattr(self.optimizer, name), getattr(optimizer, name))
@@ -1086,18 +1106,6 @@ class PretrainConfigContainer(ConfigContainerBase):
                 )
             for name in enabled:
                 setattr(self.optimizer, name, False)
-        offline_kd_cfg = self.offline_distillation
-        if (
-            offline_kd_cfg is not None
-            and offline_kd_cfg.teacher_save is not None
-            and not self.train.freeze_all_layers
-        ):
-            logger.warning(
-                "offline_distillation.teacher_save without train.freeze_all_layers: the LM loss "
-                "is still computed and gradients update the model while logits are saved. This "
-                "is intended only when saving logits during active training; for a frozen "
-                "teacher, set train.freeze_all_layers (--freeze-all-layers)."
-            )
         self.ddp.overlap_param_gather = self.optimizer.overlap_param_gather
         self.ddp.reuse_grad_buf_for_mxfp8_param_ag = (
             self.optimizer.reuse_grad_buf_for_mxfp8_param_ag
@@ -1391,7 +1399,14 @@ class RootConfigContainer(ConfigContainerBase):
         if self.algorithm is not None and self.training is None:
             raise ValueError("Algorithm sections apply to a training container.")
         self._validate_rl()
-        super().validate()
+        if self.training is not None:
+            # The training container cannot see the algorithm sections: it is told whether the
+            # run builds an optimizer, and checks the load policy finalization derives from it.
+            self.training._validate(builds_optimizer=self.builds_optimizer())
+        if self.inference is not None:
+            self.inference.validate()
+        if self.algorithm is not None:
+            self.algorithm.validate()
         # After the members: the distillation section's own validation resolves the teacher.
         self._validate_distillation()
         self._validate_offline_distillation()
@@ -1399,10 +1414,20 @@ class RootConfigContainer(ConfigContainerBase):
     def _finalize(self) -> None:
         """Apply the derivations between the members, then finalize the members."""
         self._finalize_rl()
+        self._finalize_offline_distillation()
         # Training last: an RL run finalizes its rollout deployment before training.
         for member in (self.inference, self.algorithm, self.training):
             if member is not None:
                 member.finalize()
+
+    def builds_optimizer(self) -> bool:
+        """Whether training setup builds the optimizer and its DDP wrapper: not under
+        `skip_train`, and not when the RL section skips it (`rl_skip_optimizer`)."""
+        if self.training is None:
+            return False
+        rl = None if self.algorithm is None else self.algorithm.rl
+        rl_skips_optimizer = rl is not None and rl.perform_rl_step and rl.rl_skip_optimizer
+        return not (self.training.validation.skip_train or rl_skips_optimizer)
 
     def _validate_rl(self, global_batch_size: int | None = None) -> None:
         """Check the RL section against the training container and the rollout deployment,
@@ -1460,6 +1485,7 @@ class RootConfigContainer(ConfigContainerBase):
         cuda_graph_impl = None if transformer is None else transformer.cuda_graph_impl
         rl.validate_run(
             cuda_graph_impl=cuda_graph_impl,
+            recompute_granularity=getattr(transformer, "recompute_granularity", None),
             micro_batch_size=training.train.micro_batch_size,
             global_batch_size=global_batch_size,
             train_iters=training.train.train_iters,
@@ -1489,6 +1515,13 @@ class RootConfigContainer(ConfigContainerBase):
         if rl.requires_grad_buffer_offload:
             # Applied before the training container finalizes its DDP section.
             training.ddp.grad_buffer_offload = True
+        if not self.builds_optimizer() and training.checkpoint.load_optim:
+            # No optimizer, no optimizer state to load. The training container derives this
+            # for skip_train itself; the RL section's skip is known here only.
+            from megatron.training.utils import warn_rank_0
+
+            warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
+            training.checkpoint.load_optim = False
 
     def _validate_distillation(self) -> None:
         """Check distillation against the student model and training settings."""
@@ -1511,10 +1544,17 @@ class RootConfigContainer(ConfigContainerBase):
         if (
             training.train.rampup_batch_size is not None
             or training.train.step_batch_size_schedule is not None
+            or training.train.decrease_batch_size_if_needed
         ):
-            raise ValueError("Offline distillation requires a fixed global batch size.")
+            raise ValueError(
+                "Offline distillation requires a fixed global batch size (no rampup_batch_size, "
+                "step_batch_size_schedule or decrease_batch_size_if_needed)."
+            )
         if offline_kd_cfg.teacher_save is not None:
             checkpoint = training.checkpoint
+            # Logits are flushed with each checkpoint save, and resuming reads progress from save.
+            if checkpoint.save is None:
+                raise ValueError("teacher_save requires checkpoint.save.")
             if not checkpoint.async_save or not checkpoint.use_persistent_ckpt_worker:
                 raise ValueError(
                     "teacher_save requires checkpoint.async_save and use_persistent_ckpt_worker."
@@ -1523,6 +1563,22 @@ class RootConfigContainer(ConfigContainerBase):
             raise ValueError("student_load cannot be combined with online ModelOpt distillation.")
         if training.data.dataset is None:
             raise ValueError("Offline distillation requires cfg.data.dataset for cache identity.")
+
+    def _finalize_offline_distillation(self) -> None:
+        """Warn once about saving teacher logits from a model that still trains."""
+        algorithm = self.algorithm
+        offline_kd_cfg = None if algorithm is None else algorithm.offline_distillation
+        if (
+            offline_kd_cfg is not None
+            and offline_kd_cfg.teacher_save is not None
+            and not self.training.train.freeze_all_layers
+        ):
+            logger.warning(
+                "offline_distillation.teacher_save without train.freeze_all_layers: the LM loss "
+                "is still computed and gradients update the model while logits are saved. This "
+                "is intended only when saving logits during active training; for a frozen "
+                "teacher, set train.freeze_all_layers (--freeze-all-layers)."
+            )
 
     @classmethod
     def wrap(cls, run_config: ConfigContainerBase) -> "RootConfigContainer":

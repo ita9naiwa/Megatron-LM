@@ -57,11 +57,9 @@ from megatron.training.arguments import add_logits_distillation_args, parse_and_
 from megatron.training.config import AlgorithmConfigContainer, RootConfigContainer
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
-from megatron.training.global_vars import (
-    get_offline_distillation_config,
-    get_run_config,
-    set_run_config,
-)
+from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.initialize import _get_embedding_ranks as get_embedding_ranks
+from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
 from megatron.training.utils import is_first_or_last_pipeline_stage
 
@@ -222,99 +220,6 @@ def get_batch(
 def forward_step(
     data_iterator, model: GPTModel, return_schedule_plan: bool = False, *, loss_func=language_model_loss
 ):
-    """Build (once) the offline knowledge-distillation loss callable for cached logits.
-
-    Memoized so the teacher log-probability reader is constructed a single time per
-    process, replacing the previous module-level mutable global.
-    """
-    from megatron.training.distillation import LossFuncCallable
-
-    return LossFuncCallable(
-        logprobs_dir=logprobs_dir,
-        decode_threads=decode_threads,
-        msc_prefetch_depth=msc_prefetch_depth,
-        kd_loss_alpha=kd_loss_alpha,
-        ignore_errors=ignore_errors,
-        ignore_hash=ignore_hash,
-    )
-
-
-def loss_func(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[GPTModel] = None
-):
-    """Loss function.
-
-    Args:
-        loss_mask (torch.Tensor): Used to mask out some portions of the loss
-        output_tensor (torch.Tensor): The tensor with the losses
-        model (GPTModel, optional): The model (can be wrapped)
-
-    Returns:
-        the loss scalar for this micro-batch
-        the number of non-padded tokens in this microbatch
-        a dict containing reporting metrics on the loss and number of tokens across
-            the data parallel ranks
-    """
-    cfg = get_run_config()
-
-    offline_kd_cfg = get_offline_distillation_config()
-    if offline_kd_cfg is not None and offline_kd_cfg.student_load is not None:
-        student_load_cfg = offline_kd_cfg.student_load
-        # Offline knowledge distillation loss using cached teacher log-probabilities.
-        loss_func_cached_logits = _build_cached_logits_loss_func(
-            logprobs_dir=student_load_cfg.directory,
-            decode_threads=student_load_cfg.decode_threads,
-            msc_prefetch_depth=student_load_cfg.msc_prefetch_depth,
-            kd_loss_alpha=student_load_cfg.loss_alpha,
-            ignore_errors=student_load_cfg.ignore_errors,
-            ignore_hash=student_load_cfg.ignore_hash,
-        )
-        loss, num_tokens, report = loss_func_cached_logits(loss_mask, output_tensor, model=model)
-    elif has_nvidia_modelopt and is_distillation_model(model):  # [ModelOpt]
-        loss, num_tokens, report = loss_func_modelopt(loss_mask, output_tensor, model=model)
-    else:
-        losses = output_tensor.view(-1).float()
-        loss_mask = loss_mask.view(-1).float()
-        loss = torch.sum(losses * loss_mask)
-
-        num_tokens = loss_mask.sum().clone().detach().to(torch.int)
-        report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
-
-    # Check individual rank losses are not NaN prior to DP all-reduce.
-    rerun_state_machine = get_rerun_state_machine()
-    if cfg.rerun_state_machine.check_for_nan_in_loss:
-        rerun_state_machine.validate_result(
-            result=loss,
-            rejection_func=torch.isnan,
-            message="found NaN in local forward loss calculation",
-            tolerance=0.0,  # forward pass calculations are deterministic
-            fatal=True,
-        )
-        rerun_state_machine.validate_result(
-            result=loss,
-            rejection_func=torch.isinf,
-            message="found Inf in local forward loss calculation",
-            tolerance=0.0,  # forward pass calculations are deterministic
-            fatal=True,
-        )
-    # Check for spiky loss
-    if cfg.rerun_state_machine.check_for_spiky_loss:
-        rerun_state_machine.validate_result(
-            result=loss,
-            rejection_func=partial(
-                rerun_state_machine.is_unexpectedly_large,
-                threshold=cfg.rerun_state_machine.spiky_loss_factor,
-                context="loss",
-            ),
-            message="Spiky loss",
-            tolerance=0.0,  # forward pass calculations are deterministic
-            fatal=False,
-        )
-
-    return loss, num_tokens, report
-
-
-def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = False):
     """Forward training step.
 
     Args:
@@ -487,11 +392,12 @@ if __name__ == "__main__":
         algorithm = AlgorithmConfigContainer(
             distillation=distillation, offline_distillation=offline_distillation
         )
-    set_run_config(RootConfigContainer(training=full_config, algorithm=algorithm))
+    root_config = RootConfigContainer(training=full_config, algorithm=algorithm)
+    set_run_config(root_config)
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
         ModelType.encoder_or_decoder,
-        partial(forward_step, loss_func=build_loss_func(full_config)),
+        partial(forward_step, loss_func=build_loss_func(root_config)),
         store=store,
     )

@@ -62,16 +62,8 @@ from megatron.core.utils import (
     resolve_gtp_pad_for_alignment,
     unwrap_model,
 )
-from megatron.training.argument_utils import (
-    _default_config_from_args,
-    checkpoint_config_from_args,
-    project_checkpoint_policy,
-)
-from megatron.training.config import (
-    CheckpointConfig,
-    PretrainConfigContainer,
-    TokenizerConfig,
-)
+from megatron.training.argument_utils import checkpoint_config_from_args, project_checkpoint_policy
+from megatron.training.config import CheckpointConfig, PretrainConfigContainer, TokenizerConfig
 from megatron.training.global_vars import (
     get_root_config_container,
     get_run_config,
