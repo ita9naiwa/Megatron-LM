@@ -17,20 +17,13 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, cast
 from weakref import WeakKeyDictionary
 
 import torch
 from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrder
-from .parameter_group import FsdpParameterGroup
-from .phase import Phase
-from .prefetch_queue import PrefetchQueue
 from .runtime_policy import PrefetchOrder, RuntimePolicy
-
-if TYPE_CHECKING:
-    from .module import FsdpModule
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -114,13 +107,6 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
-        self.max_inflight_reduce_scatter_inputs = runtime_policy.max_inflight_reduce_scatter_inputs
-        if self.max_inflight_reduce_scatter_inputs < 0:
-            raise ValueError("max_inflight_reduce_scatter_inputs must be non-negative.")
-        if self.max_inflight_reduce_scatter_inputs and self.use_symmetric_memory:
-            raise ValueError("RS input prefetch requires ordinary buffers.")
-        self._recording_gradient_pack_order = self.max_inflight_reduce_scatter_inputs > 0
-        self.partial_grad_buffers = None
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
@@ -198,11 +184,14 @@ class FsdpContext:
                     continue
                 self._module_names[module] = name
                 if not self._recording_execution_order:
-                    self.execution_order.append(ExecutionEvent(module, Phase.FORWARD))
+                    self.execution_order.append(
+                        ExecutionEvent(module, ExecutionEventKind.PRE_FORWARD)
+                    )
 
         if not self._recording_execution_order:
             for root in reversed(list(self._roots)):
                 _collect_backward_order(root, registered_modules, self.execution_order)
+            self._install_weight_prefetch_plan()
 
         self._registered_modules.clear()
         self.parameter_to_owner = None
@@ -302,41 +291,23 @@ class FsdpContext:
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
-        if (
-            self.max_inflight_reduce_scatter_inputs
-            and not self._recording_gradient_pack_order
-            and self.partial_grad_buffers is None
-        ):
-            self.partial_grad_buffers = PrefetchQueue(
-                self.max_inflight_reduce_scatter_inputs,
-                self._partial_grad_groups(),
-                allocate=lambda group: group.allocate_partial_grad_buffer(),
-                stream=self.inner_reduction_stream,
-            )
-            self.partial_grad_buffers.prefetch()
-
-    def _partial_grad_groups(self) -> Iterator[FsdpParameterGroup]:
-        """Parameter groups that pack a partial gradient, in recorded order."""
-        for event in self.execution_order:
-            if event.kind is not ExecutionEventKind.GRADIENT_PACK:
-                continue
-            for group in cast("FsdpModule", event.module).parameter_groups:
-                if group.requires_grad and group.requires_inner_reduction:
-                    yield group
 
     def _finish_execution_order(self) -> None:
         """Finish recording or validate replay at the execution-window boundary."""
-        if not self._recording_execution_order and self.execution_order.unshard.position != 0:
+        if not self._recording_execution_order and self.execution_order.position != 0:
             raise RuntimeError("FSDP execution ended before the recorded order was complete.")
         self._recording_execution_order = False
+        self._install_weight_prefetch_plan()
+
+    def _install_weight_prefetch_plan(self) -> None:
+        """Select each slot's weight-prefetch actions from the completed trace."""
+        from .module import install_weight_prefetch_plan
+
+        install_weight_prefetch_plan(self.execution_order)
 
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
         self._finish_execution_order()
-        self._recording_gradient_pack_order = False
-        if self.partial_grad_buffers is not None:
-            self.partial_grad_buffers.release()
-            self.partial_grad_buffers = None
 
     def post_microbatch(self) -> None:
         """Release deferred module weights after each microbatch backward."""
@@ -379,7 +350,7 @@ def _collect_backward_order(
 ) -> None:
     """Collect one root's static backward prefetch order."""
     if module in registered_modules:
-        order.append(ExecutionEvent(module, Phase.BACKWARD))
+        order.append(ExecutionEvent(module, ExecutionEventKind.PRE_BACKWARD))
 
     for child in reversed(list(module.children())):
         _collect_backward_order(child, registered_modules, order)

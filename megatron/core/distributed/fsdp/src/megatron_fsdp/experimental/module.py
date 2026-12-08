@@ -31,7 +31,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .execution_order import ExecutionEvent, ExecutionEventKind, ExecutionOrderView
+from .execution_order import Action, ExecutionEvent, ExecutionEventKind, ExecutionOrder
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -284,7 +284,9 @@ class FsdpModule:
         if context.is_recording_execution_order:
             # The first iteration is training. Include recomputation so replay
             # prefetches its forward weight planes.
-            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.FORWARD))
+            context.execution_order.append(
+                ExecutionEvent(cast(nn.Module, self), ExecutionEventKind.PRE_FORWARD)
+            )
 
         def should_prefetch() -> bool:
             """Whether this call can prefetch using the established training trace."""
@@ -329,38 +331,28 @@ class FsdpModule:
 
             if not prefetch:
                 return
-            match phase:
-                case Phase.FORWARD:
-                    prefetch_size = self._schedule_policy.forward_prefetch_size
-                case Phase.BACKWARD:
-                    prefetch_size = self._schedule_policy.backward_prefetch_size
-                case _:
-                    raise ValueError(
-                        f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
-                    )
-            order = self.context.execution_order.unshard
-            event = ExecutionEvent(cast(nn.Module, self), phase)
+            if phase is Phase.FORWARD:
+                kind = ExecutionEventKind.PRE_FORWARD
+            elif phase is Phase.BACKWARD:
+                kind = ExecutionEventKind.PRE_BACKWARD
+            else:
+                raise ValueError(
+                    f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
+                )
+            order = self.context.execution_order
+            event = ExecutionEvent(cast(nn.Module, self), kind)
             if order.peek() != event:
                 raise RuntimeError(
                     "FSDP module calls diverged from the expected execution order "
                     f"at position {order.position}: expected {order.peek()}, got {event}."
                 )
-            self._prefetch_parameter_groups(order, prefetch_size)
+            self._run_weight_prefetch_actions(order.actions_at(order.position))
+            order.advance()
 
-    def _prefetch_parameter_groups(
-        self, order: ExecutionOrderView, prefetch_size: int | None
-    ) -> None:
-        """Prefetch successors of the current event and advance once."""
-        prefetched_size = 0
-        for next_event in order.successors():
-            if prefetch_size is not None and prefetched_size >= prefetch_size:
-                break
-            fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module._unshard_parameter_groups(next_event.phase)
-            if prefetch_size is None:
-                break
-            prefetched_size += fsdp_module.num_parameter_elements
-        order.advance()
+    def _run_weight_prefetch_actions(self, actions: list[Action]) -> None:
+        """Unshard the modules selected for this event slot."""
+        for action in actions:
+            cast(FsdpModule, action.module)._unshard_parameter_groups(action.phase)
 
     def _unshard_parameter_groups(self, phase: Phase | None) -> None:
         """Ask each group to gather missing weights on the all-gather stream."""
@@ -442,7 +434,9 @@ class FsdpModule:
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
         context = self.context
         if context.is_recording_execution_order:
-            context.execution_order.append(ExecutionEvent(cast(nn.Module, self), Phase.BACKWARD))
+            context.execution_order.append(
+                ExecutionEvent(cast(nn.Module, self), ExecutionEventKind.PRE_BACKWARD)
+            )
         if self.is_root():
             context.register_post_backward_hook()
             context.pre_backward()
@@ -479,13 +473,6 @@ class FsdpModule:
         with self._nvtx_range("reduce_gradients"):
             context = self.context
             inner_reduction_stream = context.inner_reduction_stream
-            if context._recording_gradient_pack_order:
-                context.execution_order.append(
-                    ExecutionEvent(
-                        cast(nn.Module, self), Phase.BACKWARD, ExecutionEventKind.GRADIENT_PACK
-                    )
-                )
-
             for group in self._parameter_groups:
                 if not group.requires_grad:
                     continue
@@ -524,19 +511,11 @@ class FsdpModule:
         Allocate the packing buffer on the inner stream. On return, that stream
         contains the queued reduction and accumulation into main_grad.
         """
-        context = self.context
-        current_stream = context.current_stream()
-        inner_reduction_stream = context.inner_reduction_stream
-        partial_grad_buffers = context.partial_grad_buffers
-        partial_grad = (
-            partial_grad_buffers.take(group, current_stream)
-            if partial_grad_buffers is not None
-            else None
-        )
-        if partial_grad is None:
-            with torch.cuda.stream(inner_reduction_stream):
-                partial_grad = group.allocate_partial_grad_buffer()
-            current_stream.wait_stream(inner_reduction_stream)
+        current_stream = self.context.current_stream()
+        inner_reduction_stream = self.context.inner_reduction_stream
+        with torch.cuda.stream(inner_reduction_stream):
+            partial_grad = group.allocate_partial_grad_buffer()
+        current_stream.wait_stream(inner_reduction_stream)
         group.copy_gradients_to_partial_buffer(partial_grad)
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):
@@ -568,6 +547,21 @@ class FsdpModule:
             yield
         finally:
             torch.cuda.nvtx.range_pop()
+
+
+def install_weight_prefetch_plan(order: ExecutionOrder) -> None:
+    """Fill each slot from the module's forward or backward prefetch budget."""
+
+    def budget(event: ExecutionEvent) -> int | None:
+        module = cast(FsdpModule, event.module)
+        if event.kind is ExecutionEventKind.PRE_FORWARD:
+            return module._schedule_policy.forward_prefetch_size
+        return module._schedule_policy.backward_prefetch_size
+
+    def numel(module: nn.Module) -> int:
+        return cast(FsdpModule, module).num_parameter_elements
+
+    order.build_plan(budget, numel)
 
 
 def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]:
